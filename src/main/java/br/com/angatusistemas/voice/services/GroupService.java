@@ -4,12 +4,12 @@ import br.com.angatusistemas.lib.database.Saveable;
 import br.com.angatusistemas.lib.gson.GsonAPI;
 import br.com.angatusistemas.voice.entities.Group;
 import br.com.angatusistemas.voice.utils.Crypto;
+import br.com.angatusistemas.voice.utils.Ids;
 import com.google.gson.JsonParseException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.regex.Pattern;
 
 /**
  * Manages the conversation spaces: the chat everyone on the server shares and private groups shared by an invite code.
@@ -21,7 +21,6 @@ public final class GroupService {
     public static final String PUBLIC = "publico";
     private static final String OLD_PUBLIC = "radmin";
     private static final String PREFIX = "AV1.";
-    private static final Pattern ID = Pattern.compile("g_[0-9a-f]{16}");
     private static final int MAX_NAME = 40;
 
     private GroupService() {
@@ -107,7 +106,7 @@ public final class GroupService {
             }
             Invite invite = GsonAPI.get().fromJson(
                     new String(Crypto.unb64url(code.substring(PREFIX.length())), StandardCharsets.UTF_8), Invite.class);
-            boolean valid = invite != null && invite.id() != null && ID.matcher(invite.id()).matches()
+            boolean valid = invite != null && invite.id() != null && Ids.GROUP.matcher(invite.id()).matches()
                     && invite.name() != null && !invite.name().isBlank() && invite.name().length() <= MAX_NAME
                     && invite.secret() != null && Crypto.unb64url(invite.secret()).length == 16;
             if (!valid) {

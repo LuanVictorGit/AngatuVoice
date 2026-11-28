@@ -8,7 +8,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Assembles the one read model the interface renders from: identity, network, groups, peers, calls and updater.
+ * Assembles the one read model the interface renders from: identity, network, groups, peers, calls, updater and, with a
+ * server that has them, spaces, the own profile and the server's settings.
  *
  * @author Angatu Sistemas
  */
@@ -23,9 +24,12 @@ public final class StateService {
         List<GroupView> groups = GroupService.list().stream()
                 .map(g -> new GroupView(g.getId(), g.getName(), g.getKind(), g.getSecret() != null)).toList();
         List<PeerNetwork.PeerView> peers = PeerNetwork.peers();
+        // Left out entirely with an older server, which is how the interface knows to hide what it cannot do.
+        boolean modern = ServerInfo.modern();
         return new State(new Me(me.id(), me.name(), AvatarService.version(AvatarService.own().orElse(null)), ChatService.admin(),
                 ChatService.mutedUntil()), net(), Version.current().toString(), groups, peers, unread, CallService.snapshot(), SettingsService.all(), UpdateService.status(),
-                AutostartService.available(), DisplayService.monitors(), CallService.ringing());
+                AutostartService.available(), DisplayService.monitors(), CallService.ringing(), modern ? SpaceDirectory.views() : null,
+                modern ? ServerInfo.profile() : null, modern ? ServerInfo.settings() : null, ChatService.recent());
     }
 
     private static Net net() {
@@ -49,6 +53,7 @@ public final class StateService {
                         List<PeerNetwork.PeerView> peers, Map<String, ChatService.Unread> unread,
                         Map<String, List<String>> calls, Map<String, String> settings, UpdateService.Status update,
                         boolean autostartAvailable, List<DisplayService.Monitor> monitors,
-                        List<CallService.Incoming> incoming) {
+                        List<CallService.Incoming> incoming, List<JsonObject> spaces, JsonObject profile, JsonObject server,
+                        Map<String, ChatService.Recent> recent) {
     }
 }

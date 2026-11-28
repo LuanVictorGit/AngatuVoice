@@ -6,6 +6,7 @@ import br.com.angatusistemas.voice.utils.Crypto;
 import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.time.Instant;
+import java.util.regex.Pattern;
 
 /**
  * Owns the local Ed25519 identity that proves who this installation is to every other participant.
@@ -16,6 +17,7 @@ public final class IdentityService {
 
     private static final String ID = "self";
     private static final int MAX_NAME = 32;
+    private static final Pattern UNSHOWABLE = Pattern.compile("[\\p{Cntrl}\\u202A-\\u202E\\u2066-\\u2069]");
 
     private IdentityService() {
     }
@@ -40,8 +42,12 @@ public final class IdentityService {
     }
 
     public static String clean(String name) {
-        String stripped = name == null ? "" : name.replaceAll("[\\p{Cntrl}\\u202A-\\u202E\\u2066-\\u2069]", "").strip();
-        return stripped.length() > MAX_NAME ? stripped.substring(0, MAX_NAME) : stripped;
+        return clean(name, MAX_NAME);
+    }
+
+    static String clean(String name, int max) {
+        String stripped = name == null ? "" : UNSHOWABLE.matcher(name).replaceAll("").strip();
+        return stripped.length() > max ? stripped.substring(0, max) : stripped;
     }
 
     private static Identity create() {

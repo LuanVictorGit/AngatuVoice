@@ -12,10 +12,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Optional;
 
 /**
- * Files that live on the server: attachments going up, and attachments and link-preview images coming down. The page never
- * talks to the server itself; it asks this app, which adds the session token in a header and passes the bytes through.
+ * Files that live on the server: attachments and pictures going up, and attachments, pictures and link-preview images
+ * coming down. The page never talks to the server itself; it asks this app, which adds the session token in a header and
+ * passes the bytes through.
  *
  * @author Angatu Sistemas
  */
@@ -45,12 +47,27 @@ public final class RelayFiles {
             json = null;
         }
         if (response.statusCode() / 100 != 2 || json == null) {
-            // The server refuses in plain PT-BR text; anything longer or odd is not shown as is.
-            String said = response.body() == null ? "" : response.body().strip();
-            boolean readable = !said.isEmpty() && said.length() <= 200 && !said.startsWith("{") && !said.startsWith("<");
-            throw new PeerNetwork.Refused(readable ? said : "Não foi possível enviar o arquivo.");
+            throw new PeerNetwork.Refused(said(response.body()).orElse("Não foi possível enviar o arquivo."));
         }
         return json;
+    }
+
+    static HttpResponse<String> uploadMedia(String kind, byte[] data) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(PeerNetwork.httpBase() + "/api/media"))
+                .timeout(Duration.ofMinutes(2))
+                .header("X-AV-Token", token())
+                .header("X-AV-Kind", kind)
+                .header("Content-Type", "application/octet-stream")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(data))
+                .build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    // The server refuses in plain PT-BR text; anything longer or odd is not shown as is.
+    static Optional<String> said(String body) {
+        String said = body == null ? "" : body.strip();
+        boolean readable = !said.isEmpty() && said.length() <= 200 && !said.startsWith("{") && !said.startsWith("<");
+        return readable ? Optional.of(said) : Optional.empty();
     }
 
     /* The caller copies status, type and disposition, then streams the body; the body is closed by whoever writes it out. */

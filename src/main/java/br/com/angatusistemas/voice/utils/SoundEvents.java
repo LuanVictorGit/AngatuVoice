@@ -2,14 +2,7 @@ package br.com.angatusistemas.voice.utils;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParseException;
-import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
-import com.google.gson.Strictness;
-import com.google.gson.stream.JsonReader;
-import com.google.gson.stream.JsonToken;
-import java.io.IOException;
-import java.io.StringReader;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -44,13 +37,13 @@ public final class SoundEvents {
     }
 
     public static boolean valid(String text) {
-        return parse(text).filter(events -> events.size() <= MAX_EVENTS
+        return StrictJson.object(text, MAX_LENGTH).filter(events -> events.size() <= MAX_EVENTS
                 && events.entrySet().stream().allMatch(SoundEvents::validEntry)).isPresent();
     }
 
     /* Every event that played the removed file goes back to the default sound, keeping its volume. */
     public static String withoutSound(String text, String id) {
-        Optional<JsonObject> events = parse(text);
+        Optional<JsonObject> events = StrictJson.object(text, MAX_LENGTH);
         if (events.isEmpty()) {
             return text;
         }
@@ -63,21 +56,6 @@ public final class SoundEvents {
             }
         }
         return changed ? events.get().toString() : text;
-    }
-
-    private static Optional<JsonObject> parse(String text) {
-        if (text == null || text.length() > MAX_LENGTH) {
-            return Optional.empty();
-        }
-        try (JsonReader reader = new JsonReader(new StringReader(text))) {
-            // The page reads this with JSON.parse, which accepts none of Gson's shortcuts.
-            reader.setStrictness(Strictness.STRICT);
-            JsonElement root = JsonParser.parseReader(reader);
-            return reader.peek() == JsonToken.END_DOCUMENT && root instanceof JsonObject events
-                    ? Optional.of(events) : Optional.empty();
-        } catch (IOException | JsonParseException e) {
-            return Optional.empty();
-        }
     }
 
     private static boolean validEntry(Map.Entry<String, JsonElement> entry) {

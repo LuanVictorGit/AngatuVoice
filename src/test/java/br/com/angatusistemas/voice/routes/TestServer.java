@@ -32,7 +32,15 @@ final class TestServer {
     }
 
     static TestServer start() throws IOException, InterruptedException {
-        System.setProperty("angatu.server", "ws://127.0.0.1:9");
+        return start("ws://127.0.0.1:9");
+    }
+
+    // The server address is read once, when the network class loads: each test class runs in its own process.
+    static TestServer start(String relay) throws IOException, InterruptedException {
+        if (!relay.startsWith("ws://127.0.0.1:")) {
+            throw new IllegalArgumentException("a test only reaches a server on this computer");
+        }
+        System.setProperty("angatu.server", relay);
         int port;
         try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             port = probe.getLocalPort();
@@ -41,10 +49,13 @@ final class TestServer {
         Migrations.run();
         new AngatuLib("localhost", port, false);
         PeerNetwork.start();
-        HttpResponse<String> boot = HTTP.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/boot?t=" + SessionService.newBootToken())).build(),
-                HttpResponse.BodyHandlers.ofString());
-        return new TestServer(port, boot.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0]);
+        return signIn(URI.create("http://127.0.0.1:" + port + "/boot?t=" + SessionService.newBootToken()));
+    }
+
+    // A signed-in client of an interface server, from its single-use boot address.
+    static TestServer signIn(URI boot) throws IOException, InterruptedException {
+        HttpResponse<String> answer = HTTP.send(HttpRequest.newBuilder(boot).build(), HttpResponse.BodyHandlers.ofString());
+        return new TestServer(boot.getPort(), answer.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0]);
     }
 
     int port() {
@@ -65,6 +76,11 @@ final class TestServer {
 
     HttpResponse<String> get(String path) throws IOException, InterruptedException {
         return HTTP.send(request(path).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    HttpResponse<String> postJson(String path, String body) throws IOException, InterruptedException {
+        return HTTP.send(request(path).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
     HttpResponse<String> putJson(String path, String body) throws IOException, InterruptedException {

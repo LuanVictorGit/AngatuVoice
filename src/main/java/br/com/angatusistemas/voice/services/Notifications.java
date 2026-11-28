@@ -1,5 +1,6 @@
 package br.com.angatusistemas.voice.services;
 
+import br.com.angatusistemas.voice.utils.NotifyRules;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -8,7 +9,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * Bridges services to the desktop shell: shows a native notification only when the user wants them and is away.
+ * Bridges services to the desktop shell: shows a native notification only when the user wants them and is away. "Do not
+ * disturb" silences all of them, the card of an incoming call included.
  *
  * @author Angatu Sistemas
  */
@@ -38,20 +40,22 @@ public final class Notifications {
     }
 
     public static void ringing(List<CallService.Incoming> calls) {
-        ringingSink.accept(calls);
+        ringingSink.accept(ServerInfo.doNotDisturb() ? List.of() : calls);
     }
 
     public static void notify(String title, String body) {
-        if (!windowFocused.getAsBoolean() && SettingsService.flag("notifications")) {
+        if (wanted()) {
             lastChat = null;
             sink.accept(title, body);
         }
     }
 
-    public static void message(String chat, String title, String body, boolean priority) {
-        if (windowFocused.getAsBoolean() || !SettingsService.flag("notifications")) {
-            return;
-        }
+    // Whether a new message may be announced at all: asked before anything about it is worked out.
+    static boolean allows(String chat, String space, boolean mentioned) {
+        return wanted() && NotifyRules.allows(SettingsService.get("notify.chats"), chat, space, mentioned);
+    }
+
+    static void message(String chat, String title, String body, boolean priority) {
         long now = System.currentTimeMillis();
         Long previous = LAST_BY_CHAT.put(chat, now);
         if (!priority && previous != null && now - previous < SAME_CHAT_GAP_MS) {
@@ -67,5 +71,9 @@ public final class Notifications {
         String chat = lastChat;
         lastChat = null;
         return chat != null && System.currentTimeMillis() - lastShownAt < BALLOON_CLICK_MS ? chat : null;
+    }
+
+    private static boolean wanted() {
+        return !windowFocused.getAsBoolean() && !ServerInfo.doNotDisturb() && SettingsService.flag("notifications");
     }
 }

@@ -2,6 +2,7 @@ package br.com.angatusistemas.voice.services;
 
 import br.com.angatusistemas.lib.database.Saveable;
 import br.com.angatusistemas.voice.entities.Setting;
+import br.com.angatusistemas.voice.utils.NotifyRules;
 import br.com.angatusistemas.voice.utils.SoundEvents;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -131,6 +132,10 @@ public final class SettingsService {
         m.put("ui.stageSide", new Rule("62", range(25, 75)));
         m.put("ui.stageStack", new Rule("50", range(20, 70)));
         m.put("notifications", new Rule("true", BOOL));
+        // Per conversation or space: every message, only mentions, or nothing.
+        m.put("notify.chats", new Rule("{}", NotifyRules::valid));
+        // Read by the page alone, which is what plays the sound of a message.
+        m.put("notify.sounds", new Rule("true", BOOL));
         m.put("privacy.preview", new Rule("true", BOOL));
         m.put("update.channel", new Rule("stable", oneOf("stable", "beta")));
         m.put("update.token", new Rule("", v -> v.length() <= 200));

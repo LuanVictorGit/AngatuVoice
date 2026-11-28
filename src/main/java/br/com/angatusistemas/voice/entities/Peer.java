@@ -22,4 +22,7 @@ public final class Peer extends Saveable {
     private long lastSeen;
     private String avatar;
     private List<String> groups = new ArrayList<>();
+    private String accent;
+    private String avatarMedia;
+    private String bannerMedia;
 }
