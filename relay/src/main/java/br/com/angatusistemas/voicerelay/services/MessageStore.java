@@ -34,6 +34,10 @@ public final class MessageStore {
     private static final String SEQ_COLUMN = "json_extract(data,'$.seq')";
     private static final String CHAT_COLUMN = "json_extract(data,'$.chat')";
     private static final String SENDER_COLUMN = "json_extract(data,'$.sender')";
+    /* Asked on every send. The + keeps SQLite off the sender indexes: left to choose, it walks the whole history of the
+       sender instead of the one row with that nonce. */
+    public static final String BY_NONCE = "SELECT data FROM " + TABLE + " WHERE json_extract(data,'$.nonce')=? AND +" + SENDER_COLUMN
+            + "=? LIMIT 1";
     private static final int SYNC_LIMIT = 1000;
     private static final int BATCH = 500;
     private static final AtomicLong SEQ = new AtomicLong();
@@ -117,8 +121,7 @@ public final class MessageStore {
     }
 
     public static StoredMessage findByNonce(String sender, String nonce) {
-        List<StoredMessage> found = Saveable.query(StoredMessage.class, "SELECT data FROM " + TABLE
-                + " WHERE json_extract(data,'$.nonce')=? AND " + SENDER_COLUMN + "=? LIMIT 1", nonce, sender);
+        List<StoredMessage> found = Saveable.query(StoredMessage.class, BY_NONCE, nonce, sender);
         return found.isEmpty() ? null : found.getFirst();
     }
 
@@ -239,24 +242,32 @@ public final class MessageStore {
         removeRows(List.of(message));
     }
 
-    /* Removes the rows and the attachments they carry; the files go only after the rows are gone for good. */
+    /* Removes the rows and the attachments they carry; the files go only after the rows are gone for good. The rows are
+       read again with the write turn held: a file may have been replaced, or a row removed, since the caller looked. */
     private static int removeRows(List<StoredMessage> rows) {
         if (rows.isEmpty()) {
             return 0;
         }
         List<String> ids = rows.stream().map(StoredMessage::getId).toList();
-        List<String> files = rows.stream().flatMap(m -> m.getAttachments().stream()).map(AttachmentRef::id).toList();
-        long bytes = rows.stream().mapToLong(MessageStore::sizeOf).sum();
-        Saveable.transaction(() -> {
+        Removed removed = Saveable.computeInTransaction(() -> {
+            List<StoredMessage> current = findAll(ids);
+            List<String> files = current.stream().flatMap(m -> m.getAttachments().stream()).map(AttachmentRef::id).toList();
+            long bytes = current.stream().mapToLong(MessageStore::sizeOf).sum();
             Saveable.query(StoredMessage.class, "DELETE FROM " + TABLE + " WHERE id IN (" + placeholders(ids.size()) + ")", ids.toArray());
-            AttachmentStore.deleteRows(files);
+            return new Removed(files, bytes, AttachmentStore.deleteRows(files));
         });
-        BYTES.addAndGet(-bytes);
-        AttachmentStore.deleteFiles(files);
-        return files.size();
+        BYTES.addAndGet(-removed.bytes());
+        AttachmentStore.deleteFiles(removed.files(), removed.freed());
+        return removed.files().size();
     }
 
     public static int clear(Collection<String> chats) {
+        int removed = removeChats(chats);
+        BYTES.set(measure().bytes());
+        return removed;
+    }
+
+    private static int removeChats(Collection<String> chats) {
         int removed = 0;
         for (String chat : chats) {
             while (true) {
@@ -269,13 +280,13 @@ public final class MessageStore {
                 removed += batch.size();
             }
         }
-        BYTES.set(measure().bytes());
         return removed;
     }
 
-    // Conversations that stop existing, such as the channels of a deleted space: messages, files and read cursors.
+    /* Conversations that stop existing, such as the channels of a deleted space: messages, files and read cursors. Anyone
+       managing channels does this as often as they like, so the whole history is not measured again after it. */
     static void purge(Collection<String> chats) {
-        clear(chats);
+        removeChats(chats);
         Receipts.forget(chats);
     }
 
@@ -361,5 +372,8 @@ public final class MessageStore {
     }
 
     private record ChatRow(String chat) {
+    }
+
+    private record Removed(List<String> files, long bytes, long freed) {
     }
 }

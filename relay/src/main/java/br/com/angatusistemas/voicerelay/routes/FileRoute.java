@@ -6,6 +6,7 @@ import br.com.angatusistemas.voicerelay.entities.Attachment;
 import br.com.angatusistemas.voicerelay.services.AttachmentStore;
 import br.com.angatusistemas.voicerelay.services.NetHub;
 import br.com.angatusistemas.voicerelay.services.Session;
+import br.com.angatusistemas.voicerelay.services.Transfers;
 import br.com.angatusistemas.voicerelay.utils.MediaInfo;
 import io.javalin.http.Context;
 import io.javalin.http.NotFoundResponse;
@@ -42,6 +43,8 @@ public final class FileRoute extends Route {
             throw new NotFoundResponse("Anexo não encontrado.");
         }
         Path file = AttachmentStore.path(attachment.getId());
+        Transfers.Slot slot = Transfers.take(session);
+        boolean sending = false;
         try {
             long size = Files.size(file);
             String encoded = URLEncoder.encode(attachment.getName(), StandardCharsets.UTF_8).replace("+", "%20");
@@ -57,7 +60,8 @@ public final class FileRoute extends Route {
             long[] range = range(ctx.header("Range"), size);
             if (range == null) {
                 ctx.header("Content-Length", Long.toString(size));
-                ctx.result(Files.newInputStream(file));
+                ctx.result(slot.during(Files.newInputStream(file)));
+                sending = true;
                 return;
             }
             long length = range[1] - range[0] + 1;
@@ -66,11 +70,16 @@ public final class FileRoute extends Route {
             ctx.header("Content-Length", Long.toString(length));
             InputStream in = Files.newInputStream(file);
             in.skipNBytes(range[0]);
-            ctx.result(limited(in, length));
+            ctx.result(slot.during(limited(in, length)));
+            sending = true;
         } catch (NoSuchFileException e) {
             throw new NotFoundResponse("Este anexo expirou.");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        } finally {
+            if (!sending) {
+                slot.close();
+            }
         }
     }
 

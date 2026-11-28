@@ -12,7 +12,7 @@
   <properties>
     <maven.compiler.release>25</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <angatu.lib>62d2678fcb52c2f3c3da46c9221eadbf8d683ec2</angatu.lib>
+    <angatu.lib>f7833f38bd7155fdcee3c6533e55f177ba270b64</angatu.lib>
   </properties>
 
   <repositories>

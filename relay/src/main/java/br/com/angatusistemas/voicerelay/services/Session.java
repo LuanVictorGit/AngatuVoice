@@ -1,9 +1,11 @@
 package br.com.angatusistemas.voicerelay.services;
 
+import br.com.angatusistemas.lib.console.Console;
 import io.javalin.websocket.WsContext;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.jetty.websocket.api.Callback;
 
@@ -18,10 +20,12 @@ public final class Session {
     static final int FLOOD_FRAMES_PER_SECOND = 200;
     static final long SEND_WINDOW_MS = 10_000;
 
-    // What may wait to be written to a socket that stopped reading, for one connection and for all of them together.
-    private static final long MAX_PENDING_CHARS = 4L * 1024 * 1024;
-    private static final long MAX_TOTAL_PENDING_CHARS = 24L * 1024 * 1024;
-    private static final long PENDING_ALLOWED_WHEN_FULL = 256 * 1024;
+    /* What may wait to be written to sockets that stopped reading, in the bytes the server holds for it: for one
+       connection, for all of them together before the ones behind are let go, and at most, on a heap of about 56 MB. */
+    private static final long MAX_PENDING_BYTES = 4L * 1024 * 1024;
+    private static final long MAX_TOTAL_PENDING_BYTES = 10L * 1024 * 1024;
+    private static final long CEILING_PENDING_BYTES = 16L * 1024 * 1024;
+    private static final long PENDING_ALLOWED_WHEN_FULL = 64 * 1024;
     private static final AtomicLong TOTAL_PENDING = new AtomicLong();
 
     final WsContext ctx;
@@ -37,6 +41,7 @@ public final class Session {
     final Set<String> spaces = ConcurrentHashMap.newKeySet();
     final Map<String, Long> typing = new ConcurrentHashMap<>();
     private final AtomicLong pending = new AtomicLong();
+    private final AtomicBoolean cut = new AtomicBoolean();
     volatile String name;
     volatile Look look = Look.PLAIN;
     volatile boolean saidBye;
@@ -93,17 +98,24 @@ public final class Session {
         return proto >= 2;
     }
 
-    /* Sending never blocks, so an app that stops reading would pile frames up in memory: past the bound it is let go. */
+    /* Sending never blocks, so an app that stops reading would pile frames up in memory: past the bounds it is cut off.
+       A closing frame would only queue behind what it is not reading, and the memory would stay held until it timed out. */
     void send(String text) {
         if (!open()) {
             return;
         }
+        long size = utf8Length(text);
         long waiting = pending.get();
-        if (waiting > MAX_PENDING_CHARS || waiting > PENDING_ALLOWED_WHEN_FULL && TOTAL_PENDING.get() > MAX_TOTAL_PENDING_CHARS) {
-            ctx.closeSession(NetHub.CLOSE_FLOOD, "too slow");
+        long total = TOTAL_PENDING.get() + size;
+        boolean behind = waiting > 0 && (waiting + size > MAX_PENDING_BYTES
+                || total > MAX_TOTAL_PENDING_BYTES && waiting + size > PENDING_ALLOWED_WHEN_FULL);
+        if (behind || total > CEILING_PENDING_BYTES && size > PENDING_ALLOWED_WHEN_FULL) {
+            if (cut.compareAndSet(false, true)) {
+                Console.log("%s cut off for not reading: %d bytes waiting, %d on the whole server", id.substring(0, 8), waiting, total);
+                ctx.session.disconnect();
+            }
             return;
         }
-        long size = text.length();
         pending.addAndGet(size);
         TOTAL_PENDING.addAndGet(size);
         Runnable written = () -> {
@@ -111,6 +123,19 @@ public final class Session {
             TOTAL_PENDING.addAndGet(-size);
         };
         ctx.session.sendText(text, Callback.from(written, failure -> written.run()));
+    }
+
+    // The size of a frame as it is held to be written: most letters of a chat take one byte, others up to three.
+    private static long utf8Length(String text) {
+        long bytes = text.length();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 0x80) {
+                // Each half of a surrogate pair counts two of the four bytes of the pair.
+                bytes += c < 0x800 || Character.isSurrogate(c) ? 1 : 2;
+            }
+        }
+        return bytes;
     }
 
     /* One socket delivers its frames one at a time, so these counters need no lock. */

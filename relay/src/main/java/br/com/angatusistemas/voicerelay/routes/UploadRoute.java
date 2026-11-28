@@ -9,6 +9,7 @@ import br.com.angatusistemas.voicerelay.services.NetHub;
 import br.com.angatusistemas.voicerelay.services.Refusal;
 import br.com.angatusistemas.voicerelay.services.Session;
 import br.com.angatusistemas.voicerelay.services.Settings;
+import br.com.angatusistemas.voicerelay.services.Transfers;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.ContentTooLargeResponse;
 import io.javalin.http.Context;
@@ -43,7 +44,7 @@ public final class UploadRoute extends Route {
             throw new BadRequestResponse("O nome do arquivo veio em um formato inválido.");
         }
         Attachment attachment;
-        try (InputStream body = RawBody.of(ctx)) {
+        try (Transfers.Slot _ = Transfers.take(session); InputStream body = RawBody.of(ctx)) {
             // The app sends the bytes as binary and the real type here, so text files are not scanned as if they were form input.
             String declared = ctx.header("X-AV-Type");
             attachment = AttachmentStore.upload(session, name, declared == null || declared.isBlank() ? ctx.contentType() : declared, body);

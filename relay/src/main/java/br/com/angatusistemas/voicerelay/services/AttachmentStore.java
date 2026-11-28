@@ -22,13 +22,15 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Files people attach to messages, kept on disk beside the database and outside the message storage count. Uploads are
  * streamed straight to disk, never held in memory. An upload no message takes within an hour is deleted, and past the
- * attachment ceiling the oldest files go and their messages show them as expired.
+ * attachment ceiling the oldest files go and their messages show them as expired. Forwarded copies are other names of
+ * the same bytes, which count once however many names they have.
  *
  * @author Angatu Sistemas
  */
@@ -38,6 +40,8 @@ public final class AttachmentStore {
     public static final long DEFAULT_LIMIT_BYTES = 10L * 1024 * 1024 * 1024;
 
     private static final String TABLE = Saveable.tableName(Attachment.class);
+    // The bytes a row names: its own, or those of the upload it was forwarded from.
+    private static final String CONTENT = "COALESCE(json_extract(data,'$.content'),id)";
     private static final long UNBOUND_TTL_MS = 3_600_000;
     private static final int MAX_PENDING_PER_PERSON = 20;
     private static final int MAX_NAME = 200;
@@ -45,6 +49,8 @@ public final class AttachmentStore {
     private static final int BATCH = 100;
     private static final AtomicLong BYTES = new AtomicLong();
     private static final AtomicBoolean ENFORCING = new AtomicBoolean();
+    // Uploads on their way, by person, so many sent at once cannot all pass the same count of files waiting.
+    private static final Map<String, Integer> RECEIVING = new ConcurrentHashMap<>();
 
     private AttachmentStore() {
     }
@@ -53,6 +59,7 @@ public final class AttachmentStore {
         Saveable.createIndex(Attachment.class, "owner");
         Saveable.createIndex(Attachment.class, "message");
         Saveable.createIndex(Attachment.class, "createdAt");
+        Saveable.query(Attachment.class, "CREATE INDEX IF NOT EXISTS " + TABLE + "_content ON " + TABLE + "(" + CONTENT + ")");
         try {
             Files.createDirectories(dir());
             try (DirectoryStream<Path> leftovers = Files.newDirectoryStream(dir(), "*.part")) {
@@ -82,9 +89,18 @@ public final class AttachmentStore {
 
     public static Attachment upload(Session owner, String rawName, String declaredType, InputStream body) {
         AdminService.requireNotMuted(owner.id);
-        if (pending(owner.id) >= MAX_PENDING_PER_PERSON) {
-            throw new Refusal(429, "Há anexos demais esperando envio. Envie a mensagem ou espere alguns minutos.");
+        int receiving = RECEIVING.merge(owner.id, 1, Integer::sum);
+        try {
+            if (pending(owner.id) + receiving > MAX_PENDING_PER_PERSON) {
+                throw new Refusal(429, "Há anexos demais esperando envio. Envie a mensagem ou espere alguns minutos.");
+            }
+            return receive(owner, rawName, declaredType, body);
+        } finally {
+            RECEIVING.computeIfPresent(owner.id, (person, count) -> count <= 1 ? null : count - 1);
         }
+    }
+
+    private static Attachment receive(Session owner, String rawName, String declaredType, InputStream body) {
         long max = Settings.maxUploadBytes();
         String id = Ids.randomHex(16);
         Path part = dir().resolve(id + ".part");
@@ -137,7 +153,7 @@ public final class AttachmentStore {
     }
 
     /* New rows for files that already exist, for a forwarded message: the same bytes under another name, so deleting one
-       never takes the other away. Not saved yet; the caller binds them to the message. */
+       never takes the other away, and counted only once. Not saved yet; the caller binds them to the message. */
     static List<Attachment> copy(List<AttachmentRef> refs, String owner) {
         List<Attachment> copies = new ArrayList<>(refs.size());
         boolean done = false;
@@ -157,7 +173,7 @@ public final class AttachmentStore {
                 copy.setWidth(original.getWidth());
                 copy.setHeight(original.getHeight());
                 copy.setCreatedAt(System.currentTimeMillis());
-                link(path(ref.id()), path(copy.getId()));
+                copy.setContent(link(path(ref.id()), path(copy.getId())) ? contentOf(original) : null);
                 copies.add(copy);
             }
             done = true;
@@ -172,13 +188,19 @@ public final class AttachmentStore {
         }
     }
 
-    // A second name for the same bytes costs no space; where the file system cannot, the bytes are copied.
-    private static void link(Path from, Path to) throws IOException {
+    // A second name for the same bytes costs no space; where the file system cannot, the bytes are copied. True for a name.
+    private static boolean link(Path from, Path to) throws IOException {
         try {
             Files.createLink(to, from);
+            return true;
         } catch (UnsupportedOperationException | FileSystemException e) {
             Files.copy(from, to);
+            return false;
         }
+    }
+
+    private static String contentOf(Attachment attachment) {
+        return attachment.getContent() == null ? attachment.getId() : attachment.getContent();
     }
 
     static void discardCopies(List<Attachment> copies) {
@@ -244,38 +266,37 @@ public final class AttachmentStore {
         return Ids.matches(Ids.FILE, id) ? Saveable.findById(Attachment.class, id) : null;
     }
 
-    static void deleteRows(Collection<String> ids) {
+    /* Forgets the rows and says how many bytes no remaining row names. The files and the running total follow only once
+       the transaction around this is committed, through deleteFiles. */
+    static long deleteRows(Collection<String> ids) {
         List<String> valid = ids.stream().filter(id -> Ids.matches(Ids.FILE, id)).toList();
-        if (!valid.isEmpty()) {
+        if (valid.isEmpty()) {
+            return 0;
+        }
+        return Saveable.computeInTransaction(() -> {
+            Map<String, Long> sizes = new HashMap<>();
+            rows(valid).forEach(attachment -> sizes.put(contentOf(attachment), attachment.getSize()));
             Saveable.query(Attachment.class, "DELETE FROM " + TABLE + " WHERE id IN (" + MessageStore.placeholders(valid.size()) + ")",
                     valid.toArray());
-        }
+            if (!sizes.isEmpty()) {
+                Saveable.query(ContentRow.class, "SELECT json_object('content',c) AS data FROM (SELECT DISTINCT " + CONTENT + " AS c FROM "
+                        + TABLE + " WHERE " + CONTENT + " IN (" + MessageStore.placeholders(sizes.size()) + "))", sizes.keySet().toArray())
+                        .forEach(kept -> sizes.remove(kept.content()));
+            }
+            return sizes.values().stream().mapToLong(Long::longValue).sum();
+        });
     }
 
-    static void deleteFiles(Collection<String> ids) {
-        for (String id : ids) {
-            if (Ids.matches(Ids.FILE, id)) {
-                deleteQuietly(path(id));
-            }
-        }
-    }
-
-    private static void deleteQuietly(Path file) {
-        try {
-            long size = Files.exists(file) ? Files.size(file) : 0;
-            if (Files.deleteIfExists(file)) {
-                BYTES.addAndGet(-size);
-            }
-        } catch (IOException e) {
-            Console.error("Could not delete attachment file " + file.getFileName() + ": " + e.getMessage());
-        }
+    static void deleteFiles(Collection<String> ids, long freed) {
+        BYTES.addAndGet(-freed);
+        ids.stream().filter(id -> Ids.matches(Ids.FILE, id)).forEach(id -> discard(path(id)));
     }
 
     private static void discard(Path file) {
         try {
             Files.deleteIfExists(file);
         } catch (IOException e) {
-            Console.error("Could not discard an unfinished upload " + file.getFileName() + ": " + e.getMessage());
+            Console.error("Could not delete attachment file " + file.getFileName() + ": " + e.getMessage());
         }
     }
 
@@ -286,12 +307,13 @@ public final class AttachmentStore {
                 + "AND json_extract(data,'$.createdAt')<? LIMIT 500", cutoff);
         int removed = 0;
         for (Attachment attachment : stale) {
-            boolean deleted = Saveable.computeInTransaction(() -> {
+            List<String> id = List.of(attachment.getId());
+            long freed = Saveable.computeInTransaction(() -> {
                 Attachment current = Saveable.findById(Attachment.class, attachment.getId());
-                return current != null && current.getMessage() == null && Saveable.deleteById(Attachment.class, current.getId());
+                return current != null && current.getMessage() == null ? deleteRows(id) : -1L;
             });
-            if (deleted) {
-                deleteQuietly(path(attachment.getId()));
+            if (freed >= 0) {
+                deleteFiles(id, freed);
                 removed++;
             }
         }
@@ -301,7 +323,8 @@ public final class AttachmentStore {
         return removed;
     }
 
-    /* Past the ceiling the oldest files go first, until the total is back at the target; their messages keep a marker. */
+    /* Past the ceiling the oldest files go first, under every name they have, until the total is back at the target; their
+       messages keep a marker. */
     static boolean enforceLimit() {
         if (!ENFORCING.compareAndSet(false, true)) {
             return false;
@@ -322,17 +345,13 @@ public final class AttachmentStore {
                 if (batch.isEmpty()) {
                     break;
                 }
-                for (Attachment attachment : batch) {
+                for (Attachment oldest : batch) {
                     if (total <= target) {
                         break;
                     }
-                    Saveable.deleteById(Attachment.class, attachment.getId());
-                    deleteQuietly(path(attachment.getId()));
-                    total -= attachment.getSize();
-                    removed++;
-                    if (attachment.getMessage() != null) {
-                        expire(attachment.getMessage(), attachment.getId());
-                    }
+                    Eviction eviction = evict(contentOf(oldest));
+                    total -= eviction.freed();
+                    removed += eviction.names().size();
                 }
             }
             BYTES.set(measure());
@@ -343,6 +362,17 @@ public final class AttachmentStore {
         }
     }
 
+    // Read inside the transaction, so a message that took one of the names a moment ago is told as well.
+    private static Eviction evict(String content) {
+        Eviction eviction = Saveable.computeInTransaction(() -> {
+            List<Attachment> names = Saveable.query(Attachment.class, "SELECT data FROM " + TABLE + " WHERE " + CONTENT + "=?", content);
+            return new Eviction(names, deleteRows(names.stream().map(Attachment::getId).toList()));
+        });
+        deleteFiles(eviction.names().stream().map(Attachment::getId).toList(), eviction.freed());
+        eviction.names().stream().filter(name -> name.getMessage() != null).forEach(name -> expire(name.getMessage(), name.getId()));
+        return eviction;
+    }
+
     private static void expire(String messageId, String attachmentId) {
         StoredMessage updated = MessageStore.update(messageId, stored -> stored.setAttachments(stored.getAttachments().stream()
                 .map(ref -> ref.id().equals(attachmentId) ? ref.asExpired() : ref).toList()));
@@ -351,9 +381,10 @@ public final class AttachmentStore {
         }
     }
 
+    // What the files take on disk: names of the same bytes are added up once.
     public static long measure() {
-        return Saveable.query(Count.class, "SELECT json_object('n',COALESCE(SUM(json_extract(data,'$.size')),0)) AS data FROM " + TABLE)
-                .getFirst().n();
+        return Saveable.query(Count.class, "SELECT json_object('n',COALESCE(SUM(size),0)) AS data FROM (SELECT MAX(json_extract(data,"
+                + "'$.size')) AS size FROM " + TABLE + " GROUP BY " + CONTENT + ")").getFirst().n();
     }
 
     public static long bytes() {
@@ -365,5 +396,11 @@ public final class AttachmentStore {
     }
 
     private record Count(long n) {
+    }
+
+    private record ContentRow(String content) {
+    }
+
+    private record Eviction(List<Attachment> names, long freed) {
     }
 }

@@ -77,21 +77,6 @@ public final class ReportService {
             throw new Refusal("Escolha a mensagem ou a pessoa que você quer denunciar.");
         }
         String about = message == null ? null : message.getId();
-        // The same complaint still waiting is the same report.
-        List<Report> already = Saveable.query(Report.class, "SELECT data FROM " + TABLE + " WHERE json_extract(data,'$.reporter')=? AND "
-                + STATUS + "=? AND json_extract(data,'$.person')=? AND json_extract(data,'$.message') IS ? LIMIT 1",
-                session.id, Report.OPEN, person, about);
-        if (!already.isEmpty()) {
-            return created(already.getFirst());
-        }
-        if (!BY_PERSON.fits(session.id) || !BY_ADDRESS.fits(session.address)) {
-            throw new Refusal("Você fez denúncias demais em pouco tempo. Espere alguns minutos.");
-        }
-        if (openCount() >= MAX_OPEN) {
-            throw new Refusal("Há denúncias demais esperando análise. Tente de novo mais tarde.");
-        }
-        BY_PERSON.record(session.id);
-        BY_ADDRESS.record(session.address);
         Report report = new Report();
         report.setReporter(session.id);
         report.setReporterName(session.name);
@@ -107,15 +92,40 @@ public final class ReportService {
             report.setMessageTs(message.getTs());
             report.setAttachments(message.getAttachments().size());
         }
-        report.save();
-        // Past the ceiling the oldest reports already dealt with are forgotten; open ones never are.
-        long excess = Saveable.count(Report.class) - KEPT;
-        if (excess > 0) {
-            Saveable.query(Report.class, "DELETE FROM " + TABLE + " WHERE id IN (SELECT id FROM " + TABLE + " WHERE " + STATUS
-                    + "<>? ORDER BY " + AT + " LIMIT ?)", Report.OPEN, excess);
+        Report filed = file(session, report, about);
+        if (filed == report) {
+            announce(report);
         }
-        announce(report);
-        return created(report);
+        return created(filed);
+    }
+
+    /* Counted and stored with the write turn held, so complaints sent together cannot all pass the same limit. The same
+       complaint still waiting is the same report, and that one is returned. */
+    private static Report file(Session session, Report report, String about) {
+        return Saveable.computeInTransaction(() -> {
+            List<Report> already = Saveable.query(Report.class, "SELECT data FROM " + TABLE + " WHERE json_extract(data,'$.reporter')=? AND "
+                    + STATUS + "=? AND json_extract(data,'$.person')=? AND json_extract(data,'$.message') IS ? LIMIT 1",
+                    session.id, Report.OPEN, report.getPerson(), about);
+            if (!already.isEmpty()) {
+                return already.getFirst();
+            }
+            if (!BY_PERSON.fits(session.id) || !BY_ADDRESS.fits(session.address)) {
+                throw new Refusal("Você fez denúncias demais em pouco tempo. Espere alguns minutos.");
+            }
+            if (openCount() >= MAX_OPEN) {
+                throw new Refusal("Há denúncias demais esperando análise. Tente de novo mais tarde.");
+            }
+            BY_PERSON.record(session.id);
+            BY_ADDRESS.record(session.address);
+            report.save();
+            // Past the ceiling the oldest reports already dealt with are forgotten; open ones never are.
+            long excess = Saveable.count(Report.class) - KEPT;
+            if (excess > 0) {
+                Saveable.query(Report.class, "DELETE FROM " + TABLE + " WHERE id IN (SELECT id FROM " + TABLE + " WHERE " + STATUS
+                        + "<>? ORDER BY " + AT + " LIMIT ?)", Report.OPEN, excess);
+            }
+            return report;
+        });
     }
 
     private static JsonObject created(Report report) {

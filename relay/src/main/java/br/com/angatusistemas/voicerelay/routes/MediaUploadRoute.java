@@ -8,6 +8,7 @@ import br.com.angatusistemas.voicerelay.services.MediaStore;
 import br.com.angatusistemas.voicerelay.services.NetHub;
 import br.com.angatusistemas.voicerelay.services.Refusal;
 import br.com.angatusistemas.voicerelay.services.Session;
+import br.com.angatusistemas.voicerelay.services.Transfers;
 import io.javalin.http.BadRequestResponse;
 import io.javalin.http.Context;
 import io.javalin.http.HttpResponseException;
@@ -30,7 +31,7 @@ public final class MediaUploadRoute extends Route {
         Session session = NetHub.httpSession(ctx);
         String kind = ctx.header("X-AV-Kind");
         Media media;
-        try (InputStream body = RawBody.of(ctx)) {
+        try (Transfers.Slot _ = Transfers.take(session); InputStream body = RawBody.of(ctx)) {
             media = MediaStore.upload(session, kind == null ? "" : kind, body, ctx.contentLength());
         } catch (Refusal refusal) {
             throw new HttpResponseException(refusal.status(), refusal.getMessage());

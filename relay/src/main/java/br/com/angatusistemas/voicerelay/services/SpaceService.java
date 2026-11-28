@@ -5,6 +5,7 @@ import br.com.angatusistemas.voicerelay.entities.Profile;
 import br.com.angatusistemas.voicerelay.entities.Space;
 import br.com.angatusistemas.voicerelay.entities.SpaceBan;
 import br.com.angatusistemas.voicerelay.entities.SpaceMember;
+import br.com.angatusistemas.voicerelay.entities.SpaceSilence;
 import br.com.angatusistemas.voicerelay.services.SpaceAccess.Membership;
 import br.com.angatusistemas.voicerelay.utils.Fields;
 import br.com.angatusistemas.voicerelay.utils.Ids;
@@ -42,6 +43,7 @@ public final class SpaceService {
     private static final String SPACES = Saveable.tableName(Space.class);
     private static final String MEMBERS = Saveable.tableName(SpaceMember.class);
     private static final String BANS = Saveable.tableName(SpaceBan.class);
+    private static final String SILENCES = Saveable.tableName(SpaceSilence.class);
 
     private SpaceService() {
     }
@@ -53,6 +55,7 @@ public final class SpaceService {
         Saveable.createIndex(SpaceMember.class, "space");
         Saveable.createIndex(SpaceMember.class, "person");
         Saveable.createIndex(SpaceBan.class, "space");
+        Saveable.createIndex(SpaceSilence.class, "space");
     }
 
     static JsonObject handle(Session session, String type, JsonObject frame) {
@@ -185,6 +188,7 @@ public final class SpaceService {
             List<String> members = SpaceViews.membersOf(spaceId).stream().map(SpaceMember::getPerson).toList();
             Saveable.query(SpaceMember.class, "DELETE FROM " + MEMBERS + " WHERE json_extract(data,'$.space')=?", spaceId);
             Saveable.query(SpaceBan.class, "DELETE FROM " + BANS + " WHERE json_extract(data,'$.space')=?", spaceId);
+            Saveable.query(SpaceSilence.class, "DELETE FROM " + SILENCES + " WHERE json_extract(data,'$.space')=?", spaceId);
             List<String> files = MediaStore.release(space.getIcon(), space.getBanner());
             space.delete();
             // An administrator's removal of someone else's space belongs to the server's own log.
@@ -256,7 +260,9 @@ public final class SpaceService {
                     throw new Refusal("Este servidor já tem 500 membros.");
                 }
                 requireRoomToJoin(session.id);
-                newMember(spaceId, session.id).save();
+                SpaceMember member = newMember(spaceId, session.id);
+                member.setMutedUntil(takeSilence(key));
+                member.save();
                 fresh[0] = true;
             }
             return spaceId;
@@ -272,9 +278,9 @@ public final class SpaceService {
         Saveable.transaction(() -> {
             Membership actor = SpaceAccess.require(session.id, id);
             if (actor.owner()) {
-                throw new Refusal("O dono não pode sair do servidor. Transfira o servidor a outra pessoa ou apague.");
+                throw new Refusal("O dono não pode sair do servidor. Transfira o servidor a outra pessoa ou apague-o.");
             }
-            actor.member().delete();
+            drop(actor);
         });
         SpaceSync.removed(id, session.id, "left");
         return new JsonObject();
@@ -344,7 +350,7 @@ public final class SpaceService {
             if (!allowed) {
                 throw new Refusal(SpaceAccess.OUTRANKED);
             }
-            target.ifPresent(found -> found.member().delete());
+            target.ifPresent(SpaceService::drop);
             wasMember[0] = target.isPresent();
             if (ban) {
                 saveBan(id, person, reason, session.id);
@@ -355,6 +361,29 @@ public final class SpaceService {
             SpaceSync.removed(id, person, ban ? "banned" : "kicked");
         }
         return new JsonObject();
+    }
+
+    // Inside the caller's transaction. Leaving, being expelled or banned ends the membership, never a silence still running.
+    private static void drop(Membership membership) {
+        SpaceMember member = membership.member();
+        if (membership.mutedUntil() > 0) {
+            SpaceSilence silence = new SpaceSilence();
+            silence.setId(member.getId());
+            silence.setSpace(member.getSpace());
+            silence.setUntil(member.getMutedUntil());
+            silence.save();
+        }
+        member.delete();
+    }
+
+    // Inside the caller's transaction: until when someone coming back stays silent, 0 when nothing is left of it.
+    private static long takeSilence(String key) {
+        SpaceSilence silence = Saveable.findById(SpaceSilence.class, key);
+        if (silence == null) {
+            return 0;
+        }
+        silence.delete();
+        return silence.getUntil() > System.currentTimeMillis() ? silence.getUntil() : 0;
     }
 
     private static void saveBan(String spaceId, String person, String reason, String by) {

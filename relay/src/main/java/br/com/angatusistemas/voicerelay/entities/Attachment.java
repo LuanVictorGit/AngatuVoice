@@ -23,4 +23,6 @@ public final class Attachment extends Saveable {
     private long createdAt;
     private String message;
     private String chat;
+    // Set on a forwarded copy: the upload whose bytes this is another name of.
+    private String content;
 }

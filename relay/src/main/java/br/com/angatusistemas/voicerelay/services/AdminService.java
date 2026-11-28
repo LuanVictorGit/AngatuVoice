@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Administration: who proved the server's password, whether their administrator mode is on, and the powers that only
@@ -32,6 +33,7 @@ public final class AdminService {
     private static final int MAX_REASON = 200;
     private static final int MAX_BANS_LISTED = 500;
     private static final SlidingWindow FAILURES = new SlidingWindow(MAX_ATTEMPTS, ATTEMPT_WINDOW_MS);
+    private static final ReentrantLock CHECKING = new ReentrantLock();
 
     private AdminService() {
     }
@@ -69,16 +71,7 @@ public final class AdminService {
         if (expected == null || expected.isBlank()) {
             throw new Refusal("O acesso de administrador não está configurado neste servidor.");
         }
-        String byPerson = "id:" + session.id;
-        String byAddress = "ip:" + session.address;
-        if (!FAILURES.fits(byPerson) || !FAILURES.fits(byAddress)) {
-            throw new Refusal("Muitas tentativas. Tente de novo daqui a alguns minutos.");
-        }
-        if (!MessageDigest.isEqual(sha256(expected), sha256(password))) {
-            FAILURES.record(byPerson);
-            FAILURES.record(byAddress);
-            throw new Refusal("Senha incorreta.");
-        }
+        check(session, expected, password);
         Admin admin = Saveable.findById(Admin.class, session.id);
         if (admin == null) {
             admin = new Admin();
@@ -88,6 +81,25 @@ public final class AdminService {
         admin.setActive(true);
         admin.save();
         return announce(session.id);
+    }
+
+    // One check at a time, so guesses sent together cannot all pass the count before any of them is counted.
+    private static void check(Session session, String expected, String password) {
+        String byPerson = "id:" + session.id;
+        String byAddress = "ip:" + session.address;
+        CHECKING.lock();
+        try {
+            if (!FAILURES.fits(byPerson) || !FAILURES.fits(byAddress)) {
+                throw new Refusal("Muitas tentativas. Tente de novo daqui a alguns minutos.");
+            }
+            if (!MessageDigest.isEqual(sha256(expected), sha256(password))) {
+                FAILURES.record(byPerson);
+                FAILURES.record(byAddress);
+                throw new Refusal("Senha incorreta.");
+            }
+        } finally {
+            CHECKING.unlock();
+        }
     }
 
     private static JsonObject mode(Session session, boolean active) {

@@ -238,33 +238,40 @@ public final class ChatService {
         if (!own && !AdminService.powers(session.id)) {
             throw new Refusal("Só quem enviou pode editar o arquivo.");
         }
-        if (own) {
-            SpaceAccess.requireWrite(session, message.getChat());
-        }
         String oldId = Fields.text(frame, "file");
         String newId = Fields.text(frame, "with");
-        AttachmentRef old = message.getAttachments().stream().filter(a -> a.id().equals(oldId)).findFirst()
-                .orElseThrow(() -> new Refusal("Arquivo não encontrado nesta mensagem."));
-        if (!isText(old.type(), old.name())) {
-            throw new Refusal("Só arquivos de texto podem ser editados.");
-        }
-        AttachmentRef fresh = AttachmentStore.claim(List.of(newId), session.id).getFirst();
-        if (!isText(fresh.type(), fresh.name())) {
-            throw new Refusal("A nova versão precisa ser um arquivo de texto.");
-        }
-        long now = Math.max(System.currentTimeMillis(), message.getEdited() + 1);
-        StoredMessage updated = MessageStore.update(message.getId(), stored -> {
-            List<AttachmentRef> refs = new ArrayList<>(stored.getAttachments());
-            refs.replaceAll(a -> a.id().equals(oldId) ? new AttachmentRef(fresh.id(), old.name(), fresh.type(), fresh.size(), 0, 0, false) : a);
-            stored.setAttachments(refs);
-            stored.setEdited(now);
+        long[] freed = new long[1];
+        // One transaction: the new file is taken, shown and bound and the old one forgotten, or nothing changes at all.
+        StoredMessage updated = Saveable.computeInTransaction(() -> {
+            if (own) {
+                SpaceAccess.requireWrite(session, message.getChat());
+            }
+            StoredMessage current = MessageStore.find(message.getId());
+            if (current == null) {
+                throw new Refusal("Mensagem não encontrada.");
+            }
+            AttachmentRef old = current.getAttachments().stream().filter(a -> a.id().equals(oldId)).findFirst()
+                    .orElseThrow(() -> new Refusal("Arquivo não encontrado nesta mensagem."));
+            if (!isText(old.type(), old.name())) {
+                throw new Refusal("Só arquivos de texto podem ser editados.");
+            }
+            AttachmentRef fresh = AttachmentStore.claim(List.of(newId), session.id).getFirst();
+            if (!isText(fresh.type(), fresh.name())) {
+                throw new Refusal("A nova versão precisa ser um arquivo de texto.");
+            }
+            long now = Math.max(System.currentTimeMillis(), current.getEdited() + 1);
+            StoredMessage saved = MessageStore.update(current.getId(), stored -> {
+                List<AttachmentRef> refs = new ArrayList<>(stored.getAttachments());
+                refs.replaceAll(a -> a.id().equals(oldId)
+                        ? new AttachmentRef(fresh.id(), old.name(), fresh.type(), fresh.size(), 0, 0, false) : a);
+                stored.setAttachments(refs);
+                stored.setEdited(now);
+            });
+            AttachmentStore.bind(List.of(newId), saved.getId(), saved.getChat());
+            freed[0] = AttachmentStore.deleteRows(List.of(oldId));
+            return saved;
         });
-        if (updated == null) {
-            throw new Refusal("Mensagem não encontrada.");
-        }
-        AttachmentStore.bind(List.of(newId), updated.getId(), updated.getChat());
-        AttachmentStore.deleteRows(List.of(oldId));
-        AttachmentStore.deleteFiles(List.of(oldId));
+        AttachmentStore.deleteFiles(List.of(oldId), freed[0]);
         if (!own) {
             moderated(session, "chat.replaceFile", updated);
         }
@@ -357,17 +364,22 @@ public final class ChatService {
         if (inChannel && !AdminService.powers(session.id) && !SpaceAccess.moderates(session, message.getChat())) {
             throw new Refusal("Você não tem permissão para fixar mensagens neste canal.");
         }
-        if (on && message.getPinned() == 0 && MessageStore.pinned(message.getChat(), MAX_PINS).size() >= MAX_PINS) {
-            throw new Refusal("Esta conversa já tem 50 mensagens fixadas. Desafixe alguma antes.");
-        }
-        StoredMessage updated = MessageStore.update(message.getId(), stored -> {
-            if (on && stored.getPinned() == 0) {
-                stored.setPinned(System.currentTimeMillis());
-                stored.setPinnedBy(session.id);
-            } else if (!on) {
-                stored.setPinned(0);
-                stored.setPinnedBy(null);
+        // Counted with the write turn held, so pins arriving together cannot all pass the same count.
+        StoredMessage updated = Saveable.computeInTransaction(() -> {
+            StoredMessage current = MessageStore.find(message.getId());
+            if (on && current != null && current.getPinned() == 0
+                    && MessageStore.pinned(current.getChat(), MAX_PINS).size() >= MAX_PINS) {
+                throw new Refusal("Esta conversa já tem 50 mensagens fixadas. Desafixe alguma antes.");
             }
+            return MessageStore.update(message.getId(), stored -> {
+                if (on && stored.getPinned() == 0) {
+                    stored.setPinned(System.currentTimeMillis());
+                    stored.setPinnedBy(session.id);
+                } else if (!on) {
+                    stored.setPinned(0);
+                    stored.setPinnedBy(null);
+                }
+            });
         });
         if (updated == null) {
             throw new Refusal("Mensagem não encontrada.");

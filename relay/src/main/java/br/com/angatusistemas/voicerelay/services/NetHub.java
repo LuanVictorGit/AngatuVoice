@@ -14,6 +14,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
+import com.google.gson.JsonPrimitive;
 import io.javalin.http.Context;
 import io.javalin.http.ForbiddenResponse;
 import io.javalin.http.UnauthorizedResponse;
@@ -28,7 +29,9 @@ import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -67,6 +70,8 @@ public final class NetHub {
     private static final int MAX_GROUPS = 64;
     private static final int MAX_TEXT_BYTES = 128 * 1024;
     private static final int MAX_REQUEST_ID = 64;
+    private static final int MAX_LISTED_ROOMS = 128;
+    private static final JsonPrimitive LEFT = new JsonPrimitive(false);
     private static final long HELLO_TIMEOUT_MS = 10_000;
     private static final long PING_SECONDS = 25;
     private static final long IDLE_SECONDS = 90;
@@ -441,23 +446,23 @@ public final class NetHub {
         if (from.invisible() && PRESENCE_CHATTER.contains(kind)) {
             return;
         }
-        boolean joining = "sig".equals(kind) || "call".equals(kind) && Fields.flag(f, "joined");
+        // Only a plain false leaves a call: apps up to 2.4.0 also read "true" written as text, or inside a list, as joining.
+        boolean joining = "sig".equals(kind) || "call".equals(kind) && f.has("joined") && !LEFT.equals(f.get("joined"));
         String room = Fields.text(f, "room");
         if (!mayUse(from, room, joining) || !mayUse(from, to, joining)) {
             return;
         }
-        // Written once however many receive it; only a list of calls may have to differ from one receiver to the next.
-        String whole = envelope(from.id, f, 0).toString();
+        Outgoing outgoing = Outgoing.of(from, f);
         if (Ids.matches(Ids.PERSON, to)) {
             Session target = latest(to);
             if (target != null) {
-                deliver(from, target, f, room, whole);
+                deliver(target, room, outgoing);
             }
         } else if ("*".equals(to) || from.groups.contains(to) || from.channels.containsKey(to)) {
             for (String person : PEOPLE.keySet()) {
                 Session target = latest(person);
                 if (target != null && !person.equals(from.id) && ("*".equals(to) || target.canRead(to))) {
-                    deliver(from, target, f, room, whole);
+                    deliver(target, room, outgoing);
                 }
             }
         }
@@ -470,27 +475,10 @@ public final class NetHub {
         return joining ? from.mayTalk(chat) : from.canRead(chat);
     }
 
-    private static void deliver(Session from, Session target, JsonObject f, String room, String whole) {
-        if (Ids.matches(Ids.CHANNEL, room) && !target.canRead(room)) {
-            return;
+    private static void deliver(Session target, String room, Outgoing outgoing) {
+        if (!Ids.matches(Ids.CHANNEL, room) || target.canRead(room)) {
+            target.send(outgoing.seenBy(target));
         }
-        // The list of calls someone is in names only the channels both sides take part in.
-        if (f.has("rooms") && f.get("rooms").isJsonArray()) {
-            JsonArray allowed = new JsonArray();
-            for (JsonElement el : f.getAsJsonArray("rooms")) {
-                String listed = el.isJsonObject() ? Fields.text(el.getAsJsonObject(), "room") : "";
-                if (!Ids.matches(Ids.CHANNEL, listed) || from.mayTalk(listed) && target.canRead(listed)) {
-                    allowed.add(el);
-                }
-            }
-            if (allowed.size() != f.getAsJsonArray("rooms").size()) {
-                JsonObject payload = f.deepCopy();
-                payload.add("rooms", allowed);
-                target.send(envelope(from.id, payload, 0).toString());
-                return;
-            }
-        }
-        target.send(whole);
     }
 
     static JsonObject envelope(String from, JsonElement payload, long seq) {
@@ -815,5 +803,54 @@ public final class NetHub {
     }
 
     private record Pending(String challenge) {
+    }
+
+    /* A routed frame as each receiver sees it, written once for all who see the same. Only the list of calls someone is in
+       differs: it names the channels both sides take part in. */
+    private record Outgoing(String from, JsonObject payload, String[] channels, String whole, Map<BitSet, String> narrowed) {
+
+        static Outgoing of(Session from, JsonObject payload) {
+            String[] channels = new String[0];
+            if (payload.has("rooms") && payload.get("rooms").isJsonArray()) {
+                // No app lists more calls than this, and every receiver is checked against each one.
+                JsonArray listed = new JsonArray();
+                List<String> named = new ArrayList<>();
+                for (JsonElement el : payload.getAsJsonArray("rooms")) {
+                    String room = el.isJsonObject() ? Fields.text(el.getAsJsonObject(), "room") : "";
+                    boolean channel = Ids.matches(Ids.CHANNEL, room);
+                    if (listed.size() < MAX_LISTED_ROOMS && (!channel || from.mayTalk(room))) {
+                        listed.add(el);
+                        named.add(channel ? room : null);
+                    }
+                }
+                payload.add("rooms", listed);
+                channels = named.toArray(String[]::new);
+            }
+            return new Outgoing(from.id, payload, channels, envelope(from.id, payload, 0).toString(), new HashMap<>());
+        }
+
+        String seenBy(Session target) {
+            BitSet hidden = new BitSet();
+            for (int i = 0; i < channels.length; i++) {
+                if (channels[i] != null && !target.canRead(channels[i])) {
+                    hidden.set(i);
+                }
+            }
+            return hidden.isEmpty() ? whole : narrowed.computeIfAbsent(hidden, this::without);
+        }
+
+        private String without(BitSet hidden) {
+            JsonArray rooms = new JsonArray();
+            JsonArray all = payload.getAsJsonArray("rooms");
+            for (int i = 0; i < all.size(); i++) {
+                if (!hidden.get(i)) {
+                    rooms.add(all.get(i));
+                }
+            }
+            JsonObject shown = new JsonObject();
+            payload.entrySet().forEach(entry -> shown.add(entry.getKey(), entry.getValue()));
+            shown.add("rooms", rooms);
+            return envelope(from, shown, 0).toString();
+        }
     }
 }

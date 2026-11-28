@@ -175,7 +175,7 @@ class SpaceTest {
         assertTrue(late.welcome.getAsJsonArray("peers").asList().stream().noneMatch(p -> p.toString().contains(space)),
                 "only shared spaces are told");
 
-        assertEquals("O dono não pode sair do servidor. Transfira o servidor a outra pessoa ou apague.",
+        assertEquals("O dono não pode sair do servidor. Transfira o servidor a outra pessoa ou apague-o.",
                 owner.refused("space.leave", in(space)));
         guest.ok("space.leave", in(space));
         assertEquals("left", guest.next("space.remove").get("reason").getAsString());

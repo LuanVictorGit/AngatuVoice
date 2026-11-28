@@ -43,6 +43,11 @@ final class Pictures {
     }
 
     static byte[] animatedWebp(int width, int height) {
+        return animatedWebp(width, height, width, height);
+    }
+
+    /* An animation whose frames declare one size while the pictures inside them say another. */
+    static byte[] animatedWebp(int width, int height, int pictureWidth, int pictureHeight) {
         ByteArrayOutputStream canvas = new ByteArrayOutputStream();
         canvas.writeBytes(new byte[] {0x02, 0, 0, 0});
         le24(canvas, width - 1);
@@ -54,7 +59,8 @@ final class Pictures {
         le24(frame, height - 1);
         le24(frame, 100);
         frame.write(0);
-        frame.writeBytes(chunk("VP8L", vp8l(width, height, 8)));
+        frame.writeBytes(chunk("ALPH", new byte[3]));
+        frame.writeBytes(chunk("VP8L", vp8l(pictureWidth, pictureHeight, 8)));
         return riff(chunk("VP8X", canvas.toByteArray()), chunk("ANIM", new byte[6]), chunk("ANMF", frame.toByteArray()),
                 chunk("ANMF", frame.toByteArray()));
     }

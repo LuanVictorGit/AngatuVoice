@@ -74,6 +74,10 @@ public final class ForwardService {
                 throw new Refusal("Não há o que encaminhar: os anexos desta mensagem expiraram.");
             }
             List<StoredMessage> messages = Saveable.computeInTransaction(() -> {
+                // Deleted while its files were being copied: there is nothing left to forward.
+                if (MessageStore.find(source.getId()) == null) {
+                    throw new Refusal("Mensagem não encontrada.");
+                }
                 List<StoredMessage> inserted = new ArrayList<>(chats.size());
                 for (int i = 0; i < chats.size(); i++) {
                     String chat = chats.get(i);
@@ -97,7 +101,9 @@ public final class ForwardService {
                 return inserted;
             });
             stored[0] = true;
-            AttachmentStore.added(copies.stream().flatMap(List::stream).mapToLong(Attachment::getSize).sum());
+            // Only a copy of the bytes takes room; another name for them does not.
+            AttachmentStore.added(copies.stream().flatMap(List::stream).filter(copy -> copy.getContent() == null)
+                    .mapToLong(Attachment::getSize).sum());
             messages.forEach(ChatService::publish);
             return messages;
         } finally {

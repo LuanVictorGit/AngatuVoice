@@ -9,6 +9,7 @@ import br.com.angatusistemas.voicerelay.services.MessageStore;
 import br.com.angatusistemas.voicerelay.services.NetHub;
 import br.com.angatusistemas.voicerelay.services.SafeFetcher;
 import br.com.angatusistemas.voicerelay.services.Session;
+import br.com.angatusistemas.voicerelay.services.Transfers;
 import io.javalin.http.BadGatewayResponse;
 import io.javalin.http.Context;
 import io.javalin.http.NotFoundResponse;
@@ -43,22 +44,28 @@ public final class EmbedRoute extends Route {
         if (at >= embeds.size() || embeds.get(at).imageUrl() == null) {
             throw new NotFoundResponse("Imagem não encontrada.");
         }
-        SafeFetcher.Fetched image;
+        Transfers.Slot slot = Transfers.take(session);
+        boolean sending = false;
         try {
-            image = SafeFetcher.open(embeds.get(at).imageUrl(), "image/*", TIMEOUT_MS);
+            SafeFetcher.Fetched image = SafeFetcher.open(embeds.get(at).imageUrl(), "image/*", TIMEOUT_MS);
+            String type = image.mediaType();
+            if (image.status() != 200 || !type.startsWith("image/") || type.contains("svg") || image.length() > MAX_IMAGE_BYTES) {
+                close(image);
+                throw new BadGatewayResponse("Não foi possível carregar a imagem da prévia.");
+            }
+            ctx.header("X-Content-Type-Options", "nosniff");
+            ctx.header("Cache-Control", "no-store");
+            ctx.contentType(type);
+            ctx.disableCompression();
+            ctx.result(slot.during(new Capped(image.body(), MAX_IMAGE_BYTES)));
+            sending = true;
         } catch (IOException e) {
             throw new BadGatewayResponse("Não foi possível carregar a imagem da prévia.");
+        } finally {
+            if (!sending) {
+                slot.close();
+            }
         }
-        String type = image.mediaType();
-        if (image.status() != 200 || !type.startsWith("image/") || type.contains("svg") || image.length() > MAX_IMAGE_BYTES) {
-            close(image);
-            throw new BadGatewayResponse("Não foi possível carregar a imagem da prévia.");
-        }
-        ctx.header("X-Content-Type-Options", "nosniff");
-        ctx.header("Cache-Control", "no-store");
-        ctx.contentType(type);
-        ctx.disableCompression();
-        ctx.result(new Capped(image.body(), MAX_IMAGE_BYTES));
     }
 
     private static void close(SafeFetcher.Fetched image) {

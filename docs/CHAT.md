@@ -133,6 +133,9 @@ sobre o dono. Quem não tem cargo não cria cargo.
 **Limites:** 20 servidores por dono, 50 por pessoa, 50 canais, 20 cargos, 500 membros e 1.000 banidos
 por servidor.
 
+**Silêncio no servidor.** Sair, ser expulso ou banido não encerra um silêncio em andamento: quem volta
+continua silenciado até o fim do prazo.
+
 ### Pedidos
 
 | Pedido | Campos | Resposta | Exige |
@@ -203,9 +206,9 @@ nunca faz parte da view.
 - `chat.react`: ser membro e não estar silenciado. `chat.pin`: `MANAGE_MESSAGES` (administrador ativo
   também).
 - `route` com `to` ou `f.room` = canal: o servidor só entrega entre membros; `call` com
-  `joined:true` e `sig` exigem canal **de voz** e `CONNECT_VOICE` de quem envia; em `rooms`, as salas
-  de canal que um dos lados não pode ver são retiradas. O que não passa é descartado em silêncio. O
-  servidor não derruba uma ligação em andamento de quem perdeu o acesso: o app deve tirar a pessoa da
+  `joined:true` e `sig` exigem canal **de voz** e `CONNECT_VOICE` de quem envia; em `rooms` (até 128
+  salas), as salas de canal que um dos lados não pode ver são retiradas. O que não passa é descartado
+  em silêncio. O servidor não derruba uma ligação em andamento de quem perdeu o acesso: o app deve tirar a pessoa da
   sala quando receber `space.remove` ou `space.members`.
 
 ## Perfil, presença e mídia
@@ -237,7 +240,9 @@ nunca faz parte da view.
 
 - `POST /api/media`, corpo cru, `X-AV-Token`, `X-AV-Kind: avatar|banner|icon` → `201
   {id,type,size,width,height,animated}`. Só WebP e GIF (animados ou não), reconhecidos pela
-  estrutura do arquivo. `avatar` e `icon`: até 1 MB e 512 × 512; `banner`: até 3 MB e 1920 × 1080.
+  estrutura do arquivo, com até 1.500 quadros; no WebP animado, a imagem de cada quadro precisa ter o
+  tamanho que o quadro declara. `avatar` e `icon`: até 1 MB e 512 × 512; `banner`: até 3 MB e
+  1920 × 1080.
   Recusas: `400` tipo ou dimensão, `401` token, `413` grande demais, `415` formato, `429` mais de 20
   envios em 10 minutos, `507` espaço cheio.
 - `GET /api/media/{id}` com `X-AV-Token` (qualquer pessoa conectada), `nosniff`. O conteúdo de um id
@@ -310,7 +315,13 @@ Pedidos que gravam: 30 seguidos e 3 por segundo por pessoa. Leituras novas e pes
 `chat.pins`, `space.list`, `space.invite`, `space.preview`, `space.members`, `space.bans`,
 `space.audit`, `profile.get`, `profile.many`): 60 seguidas e 10 por segundo. Passou:
 "Muitas ações em pouco tempo. Espere alguns segundos e tente de novo." Uma conexão que deixa de ler
-(mais de 4 MB esperando envio, ou 256 KB quando o total passa de 24 MB) é encerrada com 4429.
+é derrubada sem quadro de fechamento (o app reconecta): com mais de 4 MB esperando envio, ou mais de
+64 KB quando o total do servidor passa de 10 MB; acima de 16 MB no total, nenhum quadro maior que
+64 KB entra na fila. A conta é em bytes.
+
+Transferências HTTP (`/api/upload`, `/api/media`, `/api/files`, `/api/embed`) ocupam uma linha de
+execução do servidor enquanto o outro lado envia ou lê: até 40 ao mesmo tempo, 24 por endereço.
+Passou: `503` com "O servidor está ocupado com outras transferências. Tente de novo em instantes."
 
 ## Pré-visualização de links (Open Graph)
 
@@ -343,6 +354,8 @@ o site não ver o endereço de quem lê.
 - Os arquivos ficam em `/data/attachments`, fora da conta de bytes das mensagens. Têm teto próprio de
   10 GiB (`ATTACHMENT_STORAGE_LIMIT_BYTES`): passou, os mais antigos são apagados até 90% do teto e a
   mensagem mostra o anexo com `expired: true` (espalhando `chat.update`).
+- Cópia encaminhada é outro nome para os mesmos bytes (hard link, campo `content` no registro): conta
+  uma vez no teto, e quando o conteúdo é o mais antigo ele sai de todas as mensagens que o mostram.
 
 ## Armazenamento
 
@@ -354,7 +367,8 @@ apagado, quando um administrador limpa uma conversa (`admin.clear`) ou apaga tud
 mensagem como está no banco: texto, autor, horários, menções, reações, metadados de prévia de link
 e as referências aos anexos. Não entram os arquivos anexados, índices, páginas livres do SQLite e as
 outras tabelas. Medição exata (`SUM(length(CAST(data AS BLOB)))`) ao iniciar e depois de cada
-limpeza em massa; entre elas, o total anda pelo tamanho de cada linha gravada, editada ou apagada.
+limpeza pedida por um administrador (`admin.clear`, `admin.wipe`); entre elas, inclusive ao apagar
+canal ou servidor, o total anda pelo tamanho de cada linha gravada, editada ou apagada.
 O número aparece em `admin.stats`.
 
 ## Administração
@@ -398,3 +412,10 @@ buscas, anexos de 8 MB, GIFs de até 3 MB, perfis, sinalização e reconexões):
 
 A folga sobre 186 MB é de 31 MB no working set privado, a parte que o contêiner não consegue
 recuperar. Falta repetir a medida dentro do contêiner Linux.
+
+Repetido no mesmo dia, já com a AngatuLibraries `f7833f3` e os limites de fila e de transferência, com
+uma carga do mesmo tipo (500 conexões, base com 200 mil mensagens, 90 s): pico de 173 MB de working
+set, 157 MB de commit e 148 MB de working set privado, 65 threads, nenhuma conexão derrubada por
+lentidão. Com 60, 400 e 480 conexões que param de ler e quadros de 120 KB em rajada, o servidor
+anterior caía por falta de memória com 60; o atual continuou de pé nos três casos (com centenas delas,
+conexões saudáveis também podem ser derrubadas e reconectam).
