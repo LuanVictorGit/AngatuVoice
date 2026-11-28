@@ -30,8 +30,12 @@
   const dmRoom = (a, b) => (a < b ? "dm:" + a + "+" + b : "dm:" + b + "+" + a);
   const roomOf = (chat) => (isDm(chat) ? dmRoom(me().id, chat.slice(3)) : chat);
   const chatOfRoom = (room) => (room.startsWith("dm:") ? "dm:" + room.slice(3).split("+").find((id) => id !== me().id) : room);
-  const nameOf = (id) => (id === me().id ? me().name : (peerOf(id) || { name: "Participante" }).name);
+  // The nickname of a server is used where that server is the context: its channels and its voice rooms.
+  const nameOf = (id, chat) => AV.people.name(id, chat || AV.rtc.room || AV.chat);
   const adminOn = () => !!(me().admin && me().admin.active);
+  const modern = () => AV.spaces.modern();
+  const isChannel = (chat) => chat.startsWith("c_");
+  const status = () => AV.people.status(me().id);
 
   // null until the first connection: opening the app connected is not news, coming back after a drop is.
   let online = null;
@@ -45,10 +49,20 @@
     if (AV.conv.current()) AV.conv.refit();
     renderAll();
     cleanStaleCalls();
+    returnToChannel();
   };
   const refreshSoon = AV.debounce(() => AV.refresh().catch(AV.fail), 200);
   const CONNECT_GRACE_MS = 6000;
   setTimeout(() => { if (AV.state) refreshSoon(); }, CONNECT_GRACE_MS + 100);
+
+  // The channel of the last session, when the servers arrive only after the window opened.
+  let awaited = null;
+  /* A channel can be waited for, or be gone: either way the conversation on screen ends up being one that exists. */
+  function returnToChannel() {
+    if (!modern() || !AV.conv.current()) return;
+    if (awaited && known(awaited)) selectChat(awaited);
+    else if (isChannel(AV.chat) && !known(AV.chat)) selectChat("publico");
+  }
 
   function cleanStaleCalls() {
     Object.entries(AV.state.calls).forEach(([room, members]) => {
@@ -112,7 +126,11 @@
       E("span", { class: "flex gap-1" }, tool("lock", "Entrar com um convite", joinGroupDialog), tool("plus", "Criar grupo", createGroupDialog)));
   }
 
+  /* A server with spaces gets the rail and its lists; an older one keeps the plain list below. */
   function renderNav() {
+    renderUnreadDot();
+    if (modern()) { AV.sidebar.render(list("nav")); return; }
+    AV.sidebar.hide();
     const network = AV.state.groups.filter((g) => g.kind === "public");
     const groups = AV.state.groups.filter((g) => g.kind !== "public");
     const peers = [...AV.state.peers].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
@@ -125,43 +143,54 @@
       peers.length === 0 && ["empty", "", () => E("div", { class: "px-2 py-2 text-xs text-faint" }, "Quando alguém entrar na rede, aparece aqui.")],
       ...peers.map((p) => navEntry("dm:" + p.id, p.name, p.online + AV.avatarVersion(p.id), () => AV.avatar(p.id, p.name, "avatar-sm", p.online))),
     ]);
-    renderUnreadDot();
   }
 
   /* On a phone the list is behind the menu button, which says when another conversation has something new. */
   function renderUnreadDot() {
-    const waiting = Object.entries(AV.state.unread || {}).some(([id, u]) => id !== AV.chat && u.count);
+    const waiting = modern() ? AV.sidebar.waiting() : Object.entries(AV.state.unread || {}).some(([id, u]) => id !== AV.chat && u.count);
     $("sidebar-unread").classList.toggle("hidden", !waiting);
     $("btn-sidebar").setAttribute("aria-label", waiting ? "Abrir conversas (há mensagens novas)" : "Abrir conversas");
   }
 
-  function chatTitle() {
-    if (isDm(AV.chat)) {
-      const p = peerOf(AV.chat.slice(3));
-      return p ? p.name : "Conversa";
-    }
-    const g = groupOf(AV.chat);
-    return g ? g.name : "Conversa";
+  /* The name of any conversation, as titles, notices and searches show it. */
+  function chatName(chat) {
+    if (isDm(chat)) return AV.people.name(chat.slice(3), chat, "Conversa");
+    if (isChannel(chat)) return (AV.spaces.channel(chat) || { name: "canal" }).name;
+    const group = groupOf(chat);
+    return group ? group.name : "Conversa";
   }
+  const chatTitle = () => chatName(AV.chat);
 
   /* The actions of the conversation. On a phone the secondary ones move into "Mais opções". */
   function conversationActions(dm, peer, group) {
     const full = !!document.fullscreenElement;
     const pins = AV.conv.pinsOpen();
+    const space = AV.spaces.ofChannel(AV.chat);
+    const muted = modern() && AV.notify.muted(AV.chat);
     return [
       group && group.hasInvite && { key: "invite", icon: "copy", label: "Convidar", text: "Convidar", run: () => inviteDialog(group) },
+      space && AV.spaces.has(space, AV.spaces.P.invite) && { key: "space-invite", icon: "user-plus", label: "Convidar para o servidor", run: () => AV.spaces.inviteDialog(space.id) },
       adminOn() && { key: "clear", icon: "eraser", label: "Apagar todas as mensagens desta conversa", danger: true, run: clearChat },
       group && group.kind !== "public" && { key: "leave-group", icon: "trash", label: "Sair do grupo", danger: true, run: () => deleteGroup(group) },
       dm && peer && { key: "remove-peer", icon: "trash", label: "Remover da lista", danger: true, run: () => removePeer(peer) },
+      modern() && AV.search && { key: "search", icon: "search", label: "Buscar (Ctrl + F)", run: () => AV.search.open(AV.chat) },
+      modern() && { key: "notify", icon: muted ? "bell-off" : "bell", label: "Notificações", menu: true, run: notifyMenu },
       { key: "pins", icon: "pin", label: "Mensagens fixadas", pressed: pins, run: () => AV.conv.togglePins() },
       { key: "fullscreen", icon: full ? "minimize" : "maximize", label: full ? "Sair da tela cheia (Esc)" : "Tela cheia", run: toggleChatFullscreen },
     ].filter(Boolean);
   }
 
+  function notifyMenu(e) {
+    // From "Mais opções" the button is already gone: the menu opens where the click was.
+    const x = (e && e.clientX) || window.innerWidth - 8;
+    const y = (e && e.clientY) || 56;
+    AV.menu("Notificações desta conversa", AV.notify.menuItems(AV.chat), x, y);
+  }
+
   function actionButton(action) {
     const kind = action.text ? "" : "btn-ghost btn-icon " + (action.danger ? "text-muted hover:text-danger" : "");
     return E("button", { class: "btn max-sm:hidden " + kind + (action.pressed ? " btn-on" : ""), title: action.label, "aria-label": action.label,
-      "aria-pressed": action.pressed === undefined ? null : String(action.pressed), onclick: action.run },
+      "aria-pressed": action.pressed === undefined ? null : String(action.pressed), "aria-haspopup": action.menu ? "menu" : null, onclick: action.run },
     AV.icon(action.icon, action.text ? "ic-sm" : ""), action.text && E("span", { class: "hidden xl:inline" }, action.text));
   }
 
@@ -172,36 +201,64 @@
     } }, AV.icon("more"));
   }
 
+  function channelTitle(channel) {
+    const topic = channel.topic;
+    return [
+      ["icon", channel.type, () => AV.icon(channel.type === "voice" ? "volume" : "hash", "text-muted")],
+      ["name", channel.name, () => E("h1", { class: "min-w-0 truncate" }, channel.name)],
+      topic && ["topic", topic, () => E("button", { class: "chat-topic min-w-0 truncate max-lg:hidden", title: "Ver o assunto do canal",
+        onclick: () => AV.modal("#" + channel.name, (body) => body.append(E("p", { class: "selectable whitespace-pre-wrap break-words" }, topic)), []) }, topic)],
+    ];
+  }
+
+  function directTitle(id, peer, title) {
+    const typing = AV.conv.typingIn(AV.chat).length > 0;
+    const online = !!(peer && peer.online);
+    const state = AV.people.status(id);
+    const text = AV.people.statusText(id);
+    const word = modern() ? AV.people.statusLabel(state) : online ? "Online" : "Offline";
+    const open = () => AV.openProfileCard(id, { chat: AV.chat });
+    const picture = () => AV.avatar(id, title, "avatar-sm", online);
+    return [
+      (peer || modern()) && ["avatar:" + id, [online, state, AV.avatarVersion(id), title].join("|"), () => (modern()
+        ? E("button", { class: "title-face flex-none", title: "Ver perfil de " + title, "aria-label": "Ver perfil de " + title, onclick: open }, picture()) : picture())],
+      ["name", title + modern(), () => E("h1", { class: "min-w-0 truncate" }, modern() ? E("button", { class: "title-name max-w-full truncate", title: "Ver perfil", onclick: open }, title) : title)],
+      (typing || peer) && ["presence", [typing, word, text].join("|"), () => (typing
+        ? E("span", { class: "chip chip-typing ml-1 flex-none max-sm:hidden" }, E("span", { class: "typing-dots", "aria-hidden": "true" }, E("i"), E("i"), E("i")), "digitando…")
+        : E("span", { class: "chip ml-1 min-w-0 max-w-48 flex-none max-lg:hidden", title: text }, E("span", { class: "truncate" }, text ? word + " · " + text : word)))],
+    ];
+  }
+
   function renderHeader() {
     const dm = isDm(AV.chat);
     const peer = dm ? peerOf(AV.chat.slice(3)) : null;
     const group = dm ? null : groupOf(AV.chat);
+    const channel = AV.spaces.channel(AV.chat);
     const room = roomOf(AV.chat);
     const inThisCall = AV.rtc.room === room;
     const title = chatTitle();
-    const typing = !!(dm && peer && AV.conv.typingIn(AV.chat).length);
     const connected = AV.state.net.connected;
-    list("chat-title")([
-      dm && peer && ["avatar:" + peer.id, peer.online + AV.avatarVersion(peer.id) + peer.name, () => AV.avatar(peer.id, peer.name, "avatar-sm", peer.online)],
-      ["name", title, () => E("h1", { class: "min-w-0 truncate" }, title)],
+    list("chat-title")(channel ? channelTitle(channel) : dm ? directTitle(AV.chat.slice(3), peer, title) : [
+      ["name", title + false, () => E("h1", { class: "min-w-0 truncate" }, title)],
       group && group.kind === "public" && ["net", String(connected), () => E("span", { class: "chip ml-1 flex-none max-lg:hidden" }, E("span", { class: "dot " + (connected ? "dot-on" : "dot-off") }), connected ? "Conectado" : "Sem conexão")],
-      dm && peer && ["presence", typing + "|" + peer.online, () => (typing
-        ? E("span", { class: "chip chip-typing ml-1 flex-none max-sm:hidden" }, E("span", { class: "typing-dots", "aria-hidden": "true" }, E("i"), E("i"), E("i")), "digitando…")
-        : E("span", { class: "chip ml-1 flex-none max-lg:hidden" }, peer.online ? "Online" : "Offline"))],
     ]);
     const actions = conversationActions(dm, peer, group);
-    const callDisabled = !!(dm && peer && !peer.online && !inThisCall);
-    const callLabel = inThisCall ? "Sair da chamada" : "Chamar";
+    // Someone who is not on the list (or offline) cannot be rung.
+    const callDisabled = !inThisCall && (channel ? !AV.spaces.mayConnect(AV.chat) : dm && !(peer && peer.online));
+    const callLabel = inThisCall ? (channel ? "Sair do canal" : "Sair da chamada") : channel ? "Entrar no canal" : "Chamar";
+    const callTitle = !callDisabled ? callLabel : channel ? "Você não tem permissão para entrar neste canal de voz" : "Essa pessoa está offline";
+    // A text channel has no call; the person on the other side of an unknown direct conversation cannot be rung.
+    const callable = channel ? channel.type === "voice" : !isChannel(AV.chat);
     list("chat-tools")([
       // The actions keep the group or person they act on, so a rename rebuilds them.
-      ...actions.map((a) => [a.key, AV.chat + title + a.label + a.pressed, () => actionButton(a)]),
-      ["more", AV.chat + title + actions.map((a) => a.label + a.pressed).join(), () => moreButton(actions)],
+      ...actions.map((a) => [a.key, AV.chat + title + a.label + a.icon + a.pressed, () => actionButton(a)]),
+      ["more", AV.chat + title + actions.map((a) => a.label + a.icon + a.pressed).join(), () => moreButton(actions)],
       ["members", "", () => E("button", { class: "btn btn-ghost btn-icon xl:hidden", title: "Participantes", "aria-label": "Participantes", "aria-controls": "members", "aria-expanded": "false", onclick: () => openDrawer("members") }, AV.icon("users"))],
-      ["call", AV.chat + inThisCall + callDisabled, () => E("button", { class: "btn max-lg:w-11 max-lg:px-0 " + (inThisCall ? "btn-danger" : "btn-primary"), title: callDisabled ? "Essa pessoa está offline" : callLabel, "aria-label": callLabel, disabled: callDisabled,
+      callable && ["call", AV.chat + inThisCall + callTitle, () => E("button", { class: "btn max-lg:w-11 max-lg:px-0 " + (inThisCall ? "btn-danger" : "btn-primary"), title: callTitle, "aria-label": callLabel, disabled: callDisabled,
         onclick: () => (inThisCall ? AV.rtc.leave() : startCall(AV.chat)) },
-      AV.icon(inThisCall ? "phone-off" : "phone", "ic-sm"), E("span", { class: "hidden lg:inline" }, callLabel))],
+      AV.icon(inThisCall ? "phone-off" : channel ? "volume" : "phone", "ic-sm"), E("span", { class: "hidden lg:inline" }, callLabel))],
     ]);
-    AV.conv.placeholder("Mensagem para " + (dm ? "" : "#") + title);
+    AV.conv.placeholder("Mensagem para " + (dm || (channel && channel.type === "voice") ? "" : "#") + title);
   }
 
   /* The whole interface goes full screen, not a box drawn inside it; Esc is the browser's own way out. */
@@ -218,26 +275,62 @@
     } catch (e) { AV.fail(e); }
   }
 
+  /* One person in the list. With a newer server a click opens their profile, and their status replaces the code. */
   function memberEntry(id, name, online, duplicate) {
     const self = id === me().id;
     const muted = !self && AV.rtc.isPeerMuted(id);
     const inCall = (AV.state.calls[roomOf(AV.chat)] || []).includes(id);
-    const signature = [name, online, !!duplicate, muted, inCall, AV.avatarVersion(id)].join("|");
+    const detail = modern() ? AV.people.statusText(id) : "";
+    const color = AV.spaces.nameColor(AV.chat, id);
+    const signature = [name, online, !!duplicate, muted, inCall, AV.avatarVersion(id), AV.people.status(id), detail, color, modern()].join("|");
     const flag = (icon, label, cls) => E("span", { class: "flex", title: label, role: "img", "aria-label": label }, AV.icon(icon, "ic-sm " + cls));
-    return ["member:" + id, signature, () => E("div", { class: "member-row flex items-center gap-3 rounded-md px-2 py-1.5" + (AV.rtc.speaking[id] ? " speaking" : ""), dataset: { peer: id } },
-      AV.avatar(id, name, "avatar-sm", online),
-      E("div", { class: "min-w-0 flex-1" }, E("div", { class: "truncate font-semibold " + (online ? "" : "text-faint") }, name),
-        E("div", { class: "truncate text-xs text-faint" }, id.slice(0, 8))),
-      duplicate && E("span", { class: "chip", title: "Outro participante usa o mesmo nome. Confira o código antes de confiar.", role: "img", "aria-label": "Nome repetido: confira o código" }, AV.icon("alert", "ic-sm")),
-      !self && online && pingSlot(id),
-      muted && flag("volume-x", "Silenciado por você", "text-danger"),
-      inCall && flag("volume", "Em chamada", "text-ok"))];
+    return ["member:" + id, signature, () => {
+      const row = E(modern() ? "button" : "div", { class: "member-row flex items-center gap-3 rounded-md px-2 py-1.5" + (AV.rtc.speaking[id] ? " speaking" : ""), dataset: { peer: id },
+        title: modern() ? "Ver perfil de " + name : null, onclick: modern() ? () => AV.openProfileCard(id, { chat: AV.chat }) : null });
+      row.append(...[AV.avatar(id, name, "avatar-sm", online, row),
+        E("div", { class: "min-w-0 flex-1" }, AV.spaces.paint(E("div", { class: "truncate font-semibold " + (online ? "" : "text-faint") }, name), online ? color : ""),
+          E("div", { class: "truncate text-xs text-faint" }, duplicate || !detail ? id.slice(0, 8) : detail)),
+        duplicate && E("span", { class: "chip", title: "Outro participante usa o mesmo nome. Confira o código antes de confiar.", role: "img", "aria-label": "Nome repetido: confira o código" }, AV.icon("alert", "ic-sm")),
+        !self && online && pingSlot(id),
+        muted && flag("volume-x", "Silenciado por você", "text-danger"),
+        inCall && flag("volume", "Em chamada", "text-ok")].filter(Boolean));
+      return row;
+    }];
+  }
+
+  const countedTitle = (key, title, count) => ["title:" + key, title + count, () => navTitle(title + " — " + count)];
+
+  /* The people of a server: online ones under their highest role, then the rest. */
+  function spaceMembers(space) {
+    const members = AV.spaces.cachedMembers(space.id);
+    const error = AV.spaces.membersError(space.id);
+    // Asked again on its own only while nothing failed, so a refusal never loops.
+    if (!error) AV.spaces.members(space.id).catch(() => {});
+    if (!members) {
+      return [error ? ["members-error", error, () => E("div", { class: "empty" }, E("div", {}, error), E("button", { class: "btn btn-sm", onclick: () => { AV.spaces.members(space.id).catch(AV.fail); renderMembers(); } }, "Tentar de novo"))]
+        : ["members-loading", "", () => E("div", { class: "chat-more", role: "status" }, E("div", { class: "spinner", "aria-hidden": "true" }), "Carregando membros…")]];
+    }
+    const people = members.map((member) => {
+      const peer = peerOf(member.id);
+      const role = AV.spaces.rolesOf(space, member.roles)[0];
+      return { id: member.id, name: AV.people.name(member.id, AV.chat, member.name), online: member.id === me().id || (peer ? peer.online : !!member.online),
+        role: role ? role.id : "", duplicate: !!(peer && peer.duplicateName) };
+    }).sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    const section = (key, title, found) => (found.length ? [countedTitle(key, title, found.length), ...found.map((p) => memberEntry(p.id, p.name, p.online, p.duplicate))] : []);
+    const online = people.filter((p) => p.online);
+    return [
+      ...space.roles.flatMap((role) => section(role.id, role.name, online.filter((p) => p.role === role.id))),
+      ...section("online", "Online", online.filter((p) => !p.role)),
+      ...section("offline", "Offline", people.filter((p) => !p.online)),
+    ];
   }
 
   function renderMembers() {
+    const space = AV.spaces.ofChannel(AV.chat);
+    if (space) { list("members-list")(spaceMembers(space)); return; }
     const group = isDm(AV.chat) ? null : groupOf(AV.chat);
     const others = AV.state.peers.filter((p) => (isDm(AV.chat) ? "dm:" + p.id === AV.chat : group && group.kind === "public" ? true : p.online && p.groups.includes(AV.chat)));
-    const section = (key, title, people) => (people.length ? [["title:" + key, String(people.length), () => navTitle(title + " — " + people.length)], ...people.map((p) => memberEntry(p.id, p.name, p.online, p.duplicateName))] : []);
+    const section = (key, title, people) => (people.length ? [countedTitle(key, title, people.length), ...people.map((p) => memberEntry(p.id, p.name, p.online, p.duplicateName))] : []);
     list("members-list")([
       ["title:you", "", () => navTitle("Você")],
       memberEntry(me().id, me().name, true, false),
@@ -282,7 +375,7 @@
     $("scrim").classList.remove("hidden");
     drawer = { node, release: AV.layer(node, closeDrawer) };
     markDrawers();
-    const target = node.querySelector('[aria-current="true"]') || node.querySelector("[data-drawer-close]");
+    const target = node.querySelector('#nav [aria-current="true"]') || node.querySelector('[aria-current="true"]') || node.querySelector("[data-drawer-close]");
     const focus = () => { if (drawer && drawer.node === node) target.focus({ preventScroll: true }); };
     focus();
     // The drawer becomes focusable on its first frame of sliding in.
@@ -310,8 +403,9 @@
         text(E("b", {}, "Sem conexão com o servidor. "), "Tentando de novo. As mensagens ficam no servidor e aparecem assim que a conexão voltar."),
         E("button", { class: "btn", onclick: () => AV.openSettings("network") }, "Ver rede"))],
       linkDown && ["link", "", () => banner("", AV.icon("refresh"), text("Reconectando ao aplicativo…"))],
+      AV.social.motd(),
       ...callsElsewhere().map(([room, members]) => {
-        const sentence = members.map(nameOf).join(", ") + (members.length > 1 ? " estão" : " está") + " em chamada em " + roomName(room) + ".";
+        const sentence = members.map((id) => nameOf(id, room)).join(", ") + (members.length > 1 ? " estão" : " está") + " em chamada em " + roomName(room) + ".";
         return ["call:" + room, sentence, () => banner("info", AV.icon("phone"), text(sentence),
           E("button", { class: "btn", onclick: () => selectChat(chatOfRoom(room)) }, "Ver"),
           E("button", { class: "btn btn-primary", onclick: () => startCall(chatOfRoom(room)) }, "Entrar"))];
@@ -322,13 +416,15 @@
 
   function roomName(room) {
     if (room.startsWith("dm:")) return "uma conversa privada";
+    if (isChannel(room)) return AV.spaces.chatLabel(room);
     const group = groupOf(room);
     return group ? group.name : "um grupo";
   }
 
+  // A voice channel is not a call to announce: who is inside shows in its server's list.
   function callsElsewhere() {
     return Object.entries(AV.state.calls).filter(([room, members]) => members.length > 0 && !members.includes(me().id)
-      && room !== roomOf(AV.chat) && !(AV.state.incoming || []).some((c) => c.room === room));
+      && !isChannel(room) && room !== roomOf(AV.chat) && !(AV.state.incoming || []).some((c) => c.room === room));
   }
 
   /* ---- latency ---- */
@@ -476,10 +572,7 @@
     const connected = AV.state.net.connected;
     const tool = (key, signature, icon, title, onclick, cls, disabled) => [key, signature, () => E("button", { class: "btn btn-icon flex-none " + (cls || ""), title, "aria-label": title, onclick, disabled: disabled || false }, AV.icon(icon))];
     list("bottombar")([
-      ["me", [me().name, AV.avatarVersion(me().id), connected].join("|"), () => E("button", { class: "me-card min-w-0 flex-none sm:flex-initial", title: "Editar perfil", "aria-label": "Editar perfil de " + me().name, onclick: openProfile }, AV.avatar(me().id, me().name, "", true),
-        E("div", { class: "hidden min-w-0 text-left sm:block" }, E("div", { class: "truncate font-semibold" }, me().name),
-          E("div", { class: "flex items-center gap-2 text-xs text-muted" }, E("span", { class: "dot " + (connected ? "dot-on" : "dot-off") }), connected ? "Conectado" : "Sem conexão")),
-        E("span", { class: "me-card-edit max-lg:hidden", "aria-hidden": "true" }, AV.icon("edit", "ic-sm")))],
+      meEntry(connected),
       ["spacer", "", () => E("div", { class: "flex-1" })],
       shareEntry(),
       pingEntry(inCall),
@@ -493,90 +586,27 @@
     paintLive();
   }
 
-  /* ---- profile: nickname, a photo of one's own or one of the ten monsters ---- */
+  /* ---- you, at the left of the bar: status with a newer server, the profile editor otherwise ---- */
 
-  function openProfile() {
-    let busy = false;
-    const preview = E("div", { class: "profile-preview" });
-    const name = E("input", { class: "input", maxlength: 32, value: me().name, "aria-label": "Apelido", placeholder: "Como os outros vão ver você" });
-    const counter = E("small", { class: "text-faint" });
-    const file = E("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true, "aria-label": "Escolher foto" });
-    const grid = E("div", { class: "monster-grid", role: "radiogroup", "aria-label": "Monstros" });
-    const actions = E("div", { class: "flex flex-wrap gap-2" });
-    const draw = () => {
-      AV.fill(preview, AV.avatar(me().id, me().name, "avatar-xl"),
-        E("div", { class: "min-w-0" }, E("div", { class: "truncate text-lg font-bold" }, me().name),
-          E("div", { class: "flex flex-wrap items-center gap-2 text-xs text-muted" }, E("span", { class: "mono break-all" }, me().id),
-            E("button", { class: "btn btn-ghost btn-sm", onclick: () => navigator.clipboard.writeText(me().id).then(() => AV.toast("Código copiado.", "ok")) }, AV.icon("copy", "ic-sm"), "Copiar código"))));
-      counter.textContent = name.value.length + "/32";
-      AV.fill(actions,
-        E("button", { class: "btn", onclick: () => file.click() }, AV.icon("paperclip", "ic-sm"), "Enviar foto"),
-        me().avatar && E("button", { class: "btn btn-ghost", onclick: () => setPhoto("", "Foto removida. Você voltou ao seu monstro padrão.") }, AV.icon("trash", "ic-sm"), "Remover foto"));
-      const standard = AV.avatarIndex(me().id);
-      // A chosen monster is stored as a photo, so which one it was is remembered apart to keep it marked here.
-      const chosen = me().avatar ? Number(AV.state.settings["profile.monster"] === "" ? -1 : AV.state.settings["profile.monster"]) : standard;
-      AV.fill(grid, Array.from({ length: 10 }, (_, i) => E("button", { class: "monster" + (i === chosen ? " on" : ""), role: "radio",
-        "aria-checked": String(i === chosen), title: i === standard ? "Seu monstro padrão" : "Usar este monstro",
-        onclick: () => pickMonster(i) }, E("img", { src: "/assets/avatars/avatar-" + i + ".svg", alt: "Monstro " + (i + 1), draggable: "false", loading: "lazy", decoding: "async" }),
-        i === standard && E("span", { class: "monster-tag" }, "padrão"))));
-    };
-    const setPhoto = async (data, done, monster) => {
-      if (busy) return;
-      busy = true;
-      try {
-        await AV.api("PUT", "/api/me/avatar", { data });
-        await AV.api("PUT", "/api/settings", { "profile.monster": monster === undefined ? "" : String(monster) });
-        await AV.refresh();
-        draw();
-        AV.toast(done, "ok");
-      } catch (e) { AV.fail(e); } finally { busy = false; }
-    };
-    /* The standard monster is simply no photo; any other one is drawn and sent as a photo, so everyone sees it. */
-    const pickMonster = async (i) => {
-      if (i === AV.avatarIndex(me().id)) { if (me().avatar) setPhoto("", "Você voltou ao seu monstro padrão."); return; }
-      const img = new Image();
-      img.src = "/assets/avatars/avatar-" + i + ".svg";
-      try {
-        await img.decode();
-        setPhoto(await AV.cropToWebp(img), "Monstro escolhido.", i);
-      } catch (e) { AV.toast("Não foi possível usar este monstro.", "error"); }
-    };
-    file.addEventListener("change", async () => {
-      const chosen = file.files[0];
-      file.value = "";
-      if (!chosen) return;
-      if (chosen.size > 5 * 1024 * 1024) { AV.toast("Escolha uma imagem de até 5 MB.", "error"); return; }
-      try { setPhoto(await AV.cropToWebp(chosen), "Foto atualizada."); } catch (e) { AV.toast("Não foi possível ler essa imagem.", "error"); }
-    });
-    name.addEventListener("input", () => { counter.textContent = name.value.length + "/32"; });
-    const saveName = async () => {
-      const next = name.value.trim();
-      if (!next) { AV.toast("Escreva um apelido.", "error"); return false; }
-      if (next === me().name) return true;
-      try {
-        await AV.api("PUT", "/api/me", { name: next });
-        await AV.refresh();
-        draw();
-        AV.toast("Apelido atualizado.", "ok");
-        return true;
-      } catch (e) { AV.fail(e); return false; }
-    };
-    name.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveName(); } });
-    AV.modal("Seu perfil", (body) => {
-      body.append(preview,
-        E("label", { class: "label mt-5" }, "Apelido"), E("div", { class: "flex items-center gap-2" }, name, counter),
-        E("small", { class: "mt-1 block text-faint" }, "É o nome que aparece para todos, nas conversas e nas chamadas."),
-        E("label", { class: "label mt-5" }, "Foto"), actions, file,
-        E("small", { class: "mt-1 block text-faint" }, "PNG, JPG, WebP ou GIF de até 5 MB. O centro da imagem vira um quadrado de 128 px."),
-        E("label", { class: "label mt-5" }, "Ou escolha um monstro"), grid);
-      draw();
-      body.dataset.wide = "1";
-    }, [
-      { label: "Fechar", run: (close) => close() },
-      { label: "Salvar apelido", primary: true, run: async (close) => { if (await saveName()) close(); } },
-    ]);
+  function meEntry(connected) {
+    const own = me();
+    const state = status();
+    const detail = !connected ? "Sem conexão" : modern() ? AV.people.statusText(own.id) || AV.people.statusLabel(state) : "Conectado";
+    const label = modern() ? "Status e perfil de " + own.name : "Editar perfil de " + own.name;
+    return ["me", [own.name, AV.avatarVersion(own.id), connected, state, detail, modern()].join("|"), () => {
+      const card = E("button", { class: "me-card min-w-0 flex-none sm:flex-initial", title: modern() ? "Status e perfil" : "Editar perfil", "aria-label": label, "aria-haspopup": modern() ? "menu" : "dialog",
+        onclick: () => {
+          if (!modern()) { AV.openProfile(); return; }
+          const r = card.getBoundingClientRect();
+          AV.openStatusMenu(r.left, r.top - 4);
+        } });
+      card.append(AV.avatar(own.id, own.name, "", connected && state !== "invisible", card),
+        E("div", { class: "hidden min-w-0 max-w-56 text-left sm:block" }, E("div", { class: "truncate font-semibold" }, own.name),
+          E("div", { class: "flex items-center gap-2 text-xs text-muted" }, modern() && connected ? AV.people.dot(state) : E("span", { class: "dot " + (connected ? "dot-on" : "dot-off") }), E("span", { class: "truncate" }, detail))),
+        E("span", { class: "me-card-edit max-lg:hidden", "aria-hidden": "true" }, AV.icon("edit", "ic-sm")));
+      return card;
+    }];
   }
-  AV.openProfile = openProfile;
 
   /* Off at once; on only after the preview, where the person sees the picture and confirms. */
   function cameraToggle() {
@@ -1204,26 +1234,56 @@
     if (rtc.room && (rtc.room === room || tiles.length)) { showCall(panel, tiles); return; }
     if (!rtc.room) dropCallView();
     const active = AV.state.calls[room] || [];
-    const empty = active.length === 0 && !rtc.room;
+    // A voice channel always offers its door, even with nobody inside.
+    const voice = (AV.spaces.channel(AV.chat) || {}).type === "voice";
+    const empty = active.length === 0 && !rtc.room && !voice;
     panel.classList.toggle("hidden", empty);
     AV.stage.update(empty ? "none" : "panel");
-    const here = rtc.room ? "Você está em outra chamada." : active.map(nameOf).join(", ") + (active.length > 1 ? " estão" : " está") + " em chamada.";
-    const signature = empty ? "empty" : [AV.chat, rtc.room, here].join("|");
+    const inside = active.map((id) => nameOf(id, room)).join(", ");
+    const allowed = !voice || AV.spaces.mayConnect(AV.chat);
+    const here = rtc.room ? (voice ? "Você está em outra chamada." + (inside ? " Aqui: " + inside + "." : "") : "Você está em outra chamada.")
+      : voice ? (!allowed ? "Você não tem permissão para entrar neste canal de voz." : inside ? inside + (active.length > 1 ? " estão" : " está") + " no canal de voz." : "Ninguém está neste canal de voz.")
+        : inside + (active.length > 1 ? " estão" : " está") + " em chamada.";
+    const signature = empty ? "empty" : [AV.chat, rtc.room, here, allowed].join("|");
     if (panel.dataset.signature === signature) return;
     panel.dataset.signature = signature;
     if (empty) { AV.fill(panel); return; }
-    AV.fill(panel, E("div", { class: "flex flex-wrap items-center gap-3" }, AV.icon("volume", "text-ok"), E("div", { class: "min-w-0 flex-1 basis-48" }, here),
-      !rtc.room && E("button", { class: "btn btn-primary", onclick: () => startCall(AV.chat) }, "Entrar na chamada"),
+    AV.fill(panel, E("div", { class: "flex flex-wrap items-center gap-3" }, AV.icon("volume", "text-ok"), E("div", { class: "min-w-0 flex-1 basis-48 break-words" }, here),
+      !rtc.room && allowed && E("button", { class: "btn btn-primary", onclick: () => startCall(AV.chat) }, voice ? "Entrar no canal" : "Entrar na chamada"),
+      rtc.room && voice && allowed && E("button", { class: "btn btn-primary", onclick: () => startCall(AV.chat) }, "Mudar para este canal"),
       rtc.room && E("button", { class: "btn", onclick: () => selectChat(chatOfRoom(rtc.room)) }, "Ir para a chamada")));
   }
 
   async function startCall(chat) {
+    if (isChannel(chat)) {
+      if ((AV.spaces.channel(chat) || {}).type !== "voice") { AV.toast("Entre em um canal de voz para falar."); return; }
+      if (!AV.spaces.mayConnect(chat)) { AV.toast("Você não tem permissão para entrar neste canal de voz.", "error"); return; }
+    }
+    if (status() === "invisible") {
+      if (!(await AV.confirm("Você está invisível", "Quem está invisível não entra em chamadas. Quer ficar online e entrar?", "Ficar online e entrar"))) return;
+      await AV.setStatus("online");
+      if (status() === "invisible") return;
+    }
     try {
       await AV.rtc.join(roomOf(chat));
       if (AV.chat !== chat) selectChat(chat);
     } catch (e) {
       AV.fail(e);
     }
+  }
+
+  /* One click on a voice channel walks into it; clicking the one you are in only shows it. */
+  function joinVoice(chat) {
+    if (AV.rtc.room === chat) selectChat(chat);
+    else if (AV.spaces.mayConnect(chat)) startCall(chat);
+    else { selectChat(chat); AV.toast("Você não tem permissão para entrar neste canal de voz."); }
+  }
+
+  /* The app already took you out (permission lost, or you went invisible): the page leaves too. */
+  function onCallRemoved({ room, reason }) {
+    if (AV.rtc.room !== room) return;
+    AV.rtc.leave();
+    AV.toast(reason === "invisible" ? "Você ficou invisível e saiu da chamada." : "Você perdeu o acesso a este canal de voz e saiu da chamada.");
   }
 
   // The ringtone follows the call at once, hidden or not; drawing waits for the next frame.
@@ -1267,16 +1327,20 @@
       } }]);
   }
 
+  async function joinGroup(code) {
+    const joined = await AV.api("POST", "/api/groups/join", { code });
+    await AV.refresh();
+    selectChat(joined.id);
+  }
+
   function joinGroupDialog() {
     const input = E("input", { class: "input mono", placeholder: "AV1.…", "aria-label": "Código do convite" });
     AV.modal("Entrar com um convite", (body) => body.append(E("label", { class: "label" }, "Código do convite"), input), [
       { label: "Cancelar", run: (close) => close() },
       { label: "Entrar", primary: true, run: async (close) => {
         try {
-          const joined = await AV.api("POST", "/api/groups/join", { code: input.value.trim() });
+          await joinGroup(input.value.trim());
           close();
-          await AV.refresh();
-          selectChat(joined.id);
         } catch (e) { AV.fail(e); }
       } }]);
   }
@@ -1317,7 +1381,9 @@
 
   function selectChat(chat) {
     closeDrawer();
+    awaited = null;
     AV.chat = chat;
+    AV.spaces.remember(chat);
     renderAll();
     AV.conv.select(chat);
     AV.api("PUT", "/api/settings", { "ui.lastChat": chat }).catch(() => {});
@@ -1349,7 +1415,9 @@
   /* Ctrl+K: jump to any conversation by typing part of its name. */
   function quickSwitcher() {
     const targets = [...AV.state.groups.map((g) => ({ id: g.id, name: g.name, icon: () => AV.icon(g.kind === "public" ? "network" : "users", "ic-sm") })),
-      ...AV.state.peers.map((p) => ({ id: "dm:" + p.id, name: p.name, icon: () => AV.avatar(p.id, p.name, "avatar-xs", p.online) }))];
+      ...AV.state.peers.map((p) => ({ id: "dm:" + p.id, name: p.name, icon: () => AV.avatar(p.id, p.name, "avatar-xs", p.online) })),
+      ...AV.spaces.all().flatMap((space) => (space.channels || []).map((c) => ({ id: c.id, name: "#" + c.name + " · " + space.name,
+        icon: () => AV.icon(c.type === "voice" ? "volume" : "hash", "ic-sm") })))];
     let index = 0;
     let close = null;
     const list = E("div", { class: "mt-3 flex max-h-80 flex-col gap-1 overflow-y-auto", role: "listbox" });
@@ -1375,10 +1443,22 @@
 
   AV.renderNav = () => redraw("nav");
   AV.renderHeaderSoon = () => redraw("header");
+  /* Names, pictures, permissions or presence changed: everything that shows them is drawn again, where it changed. */
+  AV.repaint = () => {
+    redraw("header", "call", "bottom", "nav", "members", "banners");
+    AV.conv.refresh();
+  };
   AV.openLink = openLink;
   AV.selectChat = selectChat;
   AV.admin = admin;
   AV.banDialog = banDialog;
+  AV.startCall = startCall;
+  AV.joinVoice = joinVoice;
+  AV.createGroup = createGroupDialog;
+  AV.joinGroup = joinGroup;
+  AV.groupInvite = inviteDialog;
+  AV.removePeer = removePeer;
+  AV.leaveGroup = deleteGroup;
 
   /* ---- live events ---- */
 
@@ -1465,9 +1545,12 @@
     AV.on("call.action", onCallAction);
     AV.on("call.declined", (d) => AV.rtc.onDeclined(d));
     AV.on("chat.focus", ({ chat }) => {
-      const known = chat && (chat.startsWith("dm:") ? !!peerOf(chat.slice(3)) : !!groupOf(chat));
-      if (known && chat !== AV.chat) selectChat(chat);
+      if (chat && known(chat) && chat !== AV.chat) selectChat(chat);
     });
+    AV.on("call.removed", onCallRemoved);
+    AV.on("profile.update", (profile) => { AV.people.update(profile); syncRingtone(); AV.repaint(); });
+    AV.on("server.settings", (server) => { AV.state.server = server; redraw("banners"); });
+    AV.spaces.wire();
     AV.on("call.missed", ({ name }) => { AV.sound("missed"); AV.toast("Chamada perdida de " + name + "."); });
     AV.on("call.signal", (d) => AV.rtc.handleSignal(d));
     AV.on("update", onUpdate);
@@ -1489,7 +1572,11 @@
       renderHeader();
     });
     document.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !document.querySelector(".overlay") && !AV.settingsOpen()) { e.preventDefault(); quickSwitcher(); }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || AV.topLayer()) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") { e.preventDefault(); quickSwitcher(); }
+      // Searching needs the newer server.
+      if (key === "f" && modern() && AV.search) { e.preventDefault(); AV.search.open(AV.chat); }
     });
     $("btn-open-settings").addEventListener("click", () => { closeDrawer(); AV.openSettings("app"); });
     $("brand-link").addEventListener("click", AV.openBrandSite);
@@ -1513,6 +1600,13 @@
     AV.frame("all", renderAll);
   }
 
+  /* A conversation this person can open: a group, someone known or written to before, or a channel of their servers. */
+  function known(chat) {
+    if (!chat) return false;
+    if (isDm(chat)) return !!(peerOf(chat.slice(3)) || (AV.state.recent || {})[chat]);
+    return isChannel(chat) ? !!AV.spaces.channel(chat) : !!groupOf(chat);
+  }
+
   async function init() {
     try {
       await AV.refresh();
@@ -1523,8 +1617,9 @@
       lastUpdateState = AV.state.update.state;
       enforceUpdateStatus(AV.state.update);
       const last = setting("ui.lastChat");
-      const valid = groupOf(last) || (isDm(last) && peerOf(last.slice(3)));
-      await selectChat(valid ? last : "publico");
+      const reachable = known(last);
+      await selectChat(reachable ? last : "publico");
+      if (!reachable && isChannel(last || "")) awaited = last;
       AV.live.start();
       const boot = document.getElementById("boot");
       boot.classList.add("done");

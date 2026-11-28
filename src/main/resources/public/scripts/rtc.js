@@ -545,9 +545,7 @@
       if (rtc.localShare) {
         feedShare(p);
         AV.sound(wants ? "viewerJoin" : "viewerLeave");
-        // Name is looked up at call time: app.js (nameOf) loads after this file.
-        const known = AV.state.peers.find((x) => x.id === p.id);
-        AV.toast((known && known.name ? known.name : "Alguém") + (wants ? " começou a assistir à sua tela." : " parou de assistir à sua tela."));
+        AV.toast(AV.people.name(p.id, rtc.room, "Alguém") + (wants ? " começou a assistir à sua tela." : " parou de assistir à sua tela."));
         broadcastState();
       }
       changed = true;
@@ -803,7 +801,7 @@
     const others = members.filter((id) => id !== myId());
     const joined = others.filter((id) => !previous.includes(id));
     const left = previous.filter((id) => !others.includes(id));
-    const name = (id) => (AV.state.peers.find((p) => p.id === id) || { name: "Alguém" }).name;
+    const name = (id) => AV.people.name(id, room, "Alguém");
     if (joined.length) { AV.sound("peerJoin"); AV.toast(joined.map(name).join(", ") + (joined.length > 1 ? " entraram" : " entrou") + " na chamada."); }
     if (left.length) { AV.sound("peerLeave"); AV.toast(left.map(name).join(", ") + (left.length > 1 ? " saíram" : " saiu") + " da chamada."); }
     if (others.length) stopCalling();
@@ -882,14 +880,26 @@
     hwDecodes = support.decode;
     swDecodes = support.soft.decode;
     audioContext();
-    await AV.api("POST", "/api/call/state", { room, joined: true });
+    try {
+      await AV.api("POST", "/api/call/state", { room, joined: true });
+    } catch (e) {
+      // Refused (no permission, invisible, no connection): nothing of this room stays open, not even the microphone.
+      rtc.room = null;
+      closeMic();
+      rtc.onchange();
+      throw e;
+    }
     const others = (AV.state.calls[room] || []).filter((id) => id !== myId());
     others.forEach(ensurePeer);
     vadTimer = setInterval(vadLoop, VAD_TICK_MS);
     statsTimer = setInterval(statsTick, STATS_TICK_MS);
-    // Calling an empty room is announced by the ringback itself; a chime on top of it would only blur the first ring.
-    if (others.length || cfg()["sounds.ring"] !== "true") AV.sound(voiceChannel(room) ? "voiceJoin" : "join");
-    if (!others.length) startCalling();
+    // A voice channel is a place you walk into: nobody is called, so it never rings.
+    if (voiceChannel(room)) AV.sound("voiceJoin");
+    else {
+      // Calling an empty room is announced by the ringback itself; a chime on top of it would only blur the first ring.
+      if (others.length || cfg()["sounds.ring"] !== "true") AV.sound("join");
+      if (!others.length) startCalling();
+    }
     rtc.onchange();
   }
 
@@ -1665,8 +1675,7 @@
   function warnVoiceBlocked(p) {
     if (voiceWarned) return;
     voiceWarned = true;
-    const known = AV.state.peers.find((x) => x.id === p.id);
-    AV.toast("A voz com " + (known ? known.name : "outra pessoa") + " não está passando. A rede de um de vocês pode estar bloqueando a porta 3479 (UDP e TCP). A tela pelo servidor continua funcionando.", "error");
+    AV.toast("A voz com " + AV.people.name(p.id, rtc.room, "outra pessoa") + " não está passando. A rede de um de vocês pode estar bloqueando a porta 3479 (UDP e TCP). A tela pelo servidor continua funcionando.", "error");
   }
 
   async function readStats(p) {

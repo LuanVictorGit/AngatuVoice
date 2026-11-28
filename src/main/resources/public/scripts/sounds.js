@@ -79,6 +79,8 @@
   const RINGS = new Set(["incoming", "outgoing", "waiting"]);
   // About other people, not about what you did: a deafened person asked for silence, so these stay quiet.
   const AMBIENT = new Set(["peerJoin", "peerLeave", "message", "mention", "direct", "streamStart", "streamStop", "viewerJoin", "viewerLeave"]);
+  // "Do not disturb": nothing that calls for attention. What you do yourself (calling, muting) is still heard.
+  const DISTURBING = new Set(["message", "mention", "direct", "missed", "incoming", "waiting"]);
   // A burst of messages or repeated failures is heard once, not as a machine gun.
   const MIN_GAP_MS = { message: 1500, mention: 1500, direct: 1500, error: 1000 };
   const DEFAULT_GAP_MS = 150;
@@ -221,6 +223,7 @@
       current.release();
     }
     function start(kind) {
+      if (DISTURBING.has(kind) && AV.notify.dnd()) { stop(); return; }
       if (playing && playing.kind === kind) return;
       stop();
       const preference = sounds.preference(kind);
@@ -236,6 +239,7 @@
   AV.sound = function (id) {
     if (setting("sounds.enabled") !== "true" || !files.has(id) || RINGS.has(id)) return;
     if (AMBIENT.has(id) && AV.rtc && AV.rtc.deafened) return;
+    if (DISTURBING.has(id) && AV.notify.dnd()) return;
     const preference = sounds.preference(id);
     if (preference.src === "off") return;
     const now = performance.now();

@@ -3,21 +3,28 @@
   <div class="boot-title">Angatu Voice</div>
   <div id="boot-text" class="boot-text">Carregando suas conversas…</div>
   <div class="boot-bar" aria-hidden="true"><i></i></div>
-</div><div id="shell" class="grid h-dvh grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] bg-bg0 pt-[env(safe-area-inset-top)] text-ink md:grid-cols-[224px_minmax(0,1fr)] lg:grid-cols-[256px_minmax(0,1fr)] xl:grid-cols-[256px_minmax(0,1fr)_248px] 2xl:grid-cols-[272px_minmax(0,1fr)_288px]">
-  <aside id="sidebar" class="flex min-h-0 flex-col border-r border-line bg-bg1 max-md:invisible max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:w-[min(320px,86vw)] max-md:-translate-x-full max-md:pb-[env(safe-area-inset-bottom)] max-md:pl-[env(safe-area-inset-left)] max-md:pt-[env(safe-area-inset-top)] max-md:data-open:visible max-md:data-open:translate-x-0 md:col-start-1 md:row-start-1" aria-label="Menu">
-    <div class="flex h-14 flex-none items-center gap-3 px-4">
-      <img src="/assets/icon-64.png" width="28" height="28" alt="" draggable="false">
-      <span class="min-w-0 flex-1 truncate text-base font-bold tracking-tight">Angatu Voice</span>
-      <button type="button" class="btn btn-ghost btn-icon -mr-2 md:hidden" data-drawer-close title="Fechar (Esc)" aria-label="Fechar o menu"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-    </div>
-    <nav id="nav" class="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 pb-2" aria-label="Conversas"></nav>
-    <div class="flex-none border-t border-line p-2">
-      <button id="btn-open-settings" type="button" class="nav-item"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg><span>Configurações</span></button>
-      <a id="brand-link" class="brand-mark mt-2 flex items-center gap-2 rounded-md px-2 pb-1 pt-3 md:px-3" href="https://angatusistemas.com.br" target="_blank" rel="noopener" title="Abrir o site da Angatu Sistemas">
-        <span class="brand-label">Desenvolvido por</span>
-        <img class="brand-on-dark brand-logo" src="/assets/angatu-sistemas.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
-        <img class="brand-on-light brand-logo" src="/assets/angatu-sistemas-escuro.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
-      </a>
+</div><div id="shell" class="grid h-dvh grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] bg-bg0 pt-[env(safe-area-inset-top)] text-ink md:grid-cols-[224px_minmax(0,1fr)] lg:grid-cols-[256px_minmax(0,1fr)] xl:grid-cols-[256px_minmax(0,1fr)_248px] 2xl:grid-cols-[272px_minmax(0,1fr)_288px] md:data-rail:grid-cols-[288px_minmax(0,1fr)] lg:data-rail:grid-cols-[320px_minmax(0,1fr)] xl:data-rail:grid-cols-[312px_minmax(0,1fr)_240px] 2xl:data-rail:grid-cols-[344px_minmax(0,1fr)_288px]">
+  <aside id="sidebar" class="flex min-h-0 border-r border-line bg-bg1 max-md:invisible max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:w-[min(320px,86vw)] max-md:data-rail:w-[min(368px,92vw)] max-md:-translate-x-full max-md:pb-[env(safe-area-inset-bottom)] max-md:pl-[env(safe-area-inset-left)] max-md:pt-[env(safe-area-inset-top)] max-md:data-open:visible max-md:data-open:translate-x-0 md:col-start-1 md:row-start-1" aria-label="Menu">
+    <nav id="rail" class="rail flex w-16 flex-none flex-col items-center gap-2 overflow-y-auto overflow-x-hidden overscroll-contain border-r border-line bg-bg0 py-2" aria-label="Servidores" hidden></nav>
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div class="flex h-14 flex-none items-center gap-2 px-2">
+        <div id="side-title" class="flex min-w-0 flex-1 items-center px-2">
+          <div class="flex min-w-0 flex-1 items-center gap-3">
+            <img src="/assets/icon-64.png" width="28" height="28" alt="" draggable="false">
+            <span class="min-w-0 flex-1 truncate text-base font-bold tracking-tight">Angatu Voice</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon flex-none md:hidden" data-drawer-close title="Fechar (Esc)" aria-label="Fechar o menu"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <nav id="nav" class="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-2" aria-label="Conversas"></nav>
+      <div class="flex-none border-t border-line p-2">
+        <button id="btn-open-settings" type="button" class="nav-item"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg><span>Configurações</span></button>
+        <a id="brand-link" class="brand-mark mt-2 flex flex-wrap items-center gap-x-2 rounded-md px-2 pb-1 pt-3 md:px-3" href="https://angatusistemas.com.br" target="_blank" rel="noopener" title="Abrir o site da Angatu Sistemas">
+          <span class="brand-label">Desenvolvido por</span>
+          <img class="brand-on-dark brand-logo" src="/assets/angatu-sistemas.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
+          <img class="brand-on-light brand-logo" src="/assets/angatu-sistemas-escuro.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
+        </a>
+      </div>
     </div>
   </aside>
 

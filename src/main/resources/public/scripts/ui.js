@@ -166,20 +166,30 @@ AV.avatarIndex = function (id) {
   return hash % 10;
 };
 
+/* Changes whenever a picture of this person changes: lists use it to know when to draw them again. */
 AV.avatarVersion = function (id) {
-  const s = AV.state;
-  if (!s) return "";
-  if (s.me && s.me.id === id) return s.me.avatar || "";
-  const peer = (s.peers || []).find((p) => p.id === id);
-  return peer ? peer.avatar || "" : "";
+  if (!AV.state || !AV.state.me) return "";
+  const look = AV.people.look(id);
+  return look.legacy + "|" + look.media;
 };
 
-AV.avatar = function (id, name, size, online) {
-  const version = AV.avatarVersion(id);
-  const src = version ? "/api/avatar/" + id + "?v=" + version : "/assets/avatars/avatar-" + AV.avatarIndex(id) + ".svg";
-  const node = AV.el("div", { class: "avatar " + (size || ""), "aria-hidden": "true", title: name || "" },
-    AV.el("img", { src, alt: "", draggable: "false", class: "avatar-img", loading: "lazy", decoding: "async" }));
-  if (online !== undefined) node.append(AV.el("span", { class: "presence" + (online ? " on" : "") }));
+const AVATAR_SIDES = { "avatar-xs": 18, "avatar-sm": 28, "avatar-md": 40, "avatar-lg": 64, "avatar-xl": 88 };
+
+/* A person's picture: the one that may move when they chose it, and the still one (or a monster) until it arrives.
+   `hover` is what the pointer must be on to move it on a light computer; the picture itself by default. */
+AV.avatar = function (id, name, size, online, hover) {
+  const look = AV.people.look(id);
+  const src = look.legacy ? "/api/avatar/" + id + "?v=" + look.legacy : "/assets/avatars/avatar-" + AV.avatarIndex(id) + ".svg";
+  const still = AV.el("img", { src, alt: "", draggable: "false", class: "avatar-img", loading: "lazy", decoding: "async" });
+  const node = AV.el("div", { class: "avatar " + (size || ""), "aria-hidden": "true", title: name || "" }, still);
+  if (look.media) {
+    const side = AVATAR_SIDES[size] || 38;
+    AV.media.into(node, still, look.media, { width: side, height: side, hover });
+  }
+  if (online !== undefined) {
+    const status = online ? AV.people.status(id) : "offline";
+    node.append(AV.el("span", { class: "presence" + (online ? " on is-" + status : "") }));
+  }
   return node;
 };
 
@@ -350,6 +360,13 @@ AV.confirm = function (title, text, label, danger) {
 
   AV.menuItem = (icon, label, run, danger) => AV.el("button", { class: "ctx-item" + (danger ? " danger" : ""), role: "menuitem", onclick: (e) => { AV.closeMenu(); run(e); } }, AV.icon(icon, "ic-sm"), label);
 
+  /* One of a set of choices, the current one marked. `extra` adds a leading mark and a line of explanation. */
+  AV.menuChoice = (label, checked, run, extra) => AV.el("button", { class: "ctx-item" + (extra && extra.hint ? " tall" : ""), role: "menuitemradio", "aria-checked": String(!!checked),
+    onclick: () => { AV.closeMenu(); run(); } },
+  (extra && extra.lead) || null,
+  AV.el("span", { class: "min-w-0 flex-1" }, label, extra && extra.hint && AV.el("small", { class: "block whitespace-normal text-faint" }, extra.hint)),
+  AV.icon("check", "ic-sm" + (checked ? "" : " invisible")));
+
   document.addEventListener("pointerdown", (e) => { if (open && !open.node.contains(e.target)) AV.closeMenu(); }, true);
   window.addEventListener("resize", AV.closeMenu);
 })();
@@ -365,6 +382,20 @@ AV.day = function (ts) {
   if (d.toDateString() === today.toDateString()) return "Hoje";
   if (d.toDateString() === yesterday.toDateString()) return "Ontem";
   return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "long", year: "numeric" });
+};
+
+/* The time of a conversation's last message, as phone messengers show it. */
+AV.shortTime = function (ts) {
+  const d = new Date(ts);
+  const day = AV.day(ts);
+  if (day === "Hoje") return AV.time(ts);
+  if (day === "Ontem") return day;
+  if (Date.now() - ts < 6 * 86400000) return d.toLocaleDateString("pt-BR", { weekday: "short" }).replace(".", "");
+  return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "2-digit" });
+};
+
+AV.moment = function (ts) {
+  return new Date(ts).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
 };
 
 AV.bytes = function (n) {

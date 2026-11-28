@@ -473,11 +473,51 @@
       toggle("startMinimized", "Iniciar escondido na bandeja", "Abre sem mostrar a janela, mas já conectado e recebendo chamadas."),
       toggle("minimizeToTray", "Minimizar para a bandeja", "Ao minimizar, a janela sai também da barra de tarefas e fica só na bandeja."),
       toggle("closeToTray", "Fechar para a bandeja", "O botão de fechar só esconde a janela, e você continua recebendo chamadas. Para encerrar de verdade, use Sair no ícone da bandeja."),
-      toggle("notifications", "Notificações", "Avisa sobre mensagens e entradas quando a janela está em segundo plano."),
-      toggle("privacy.preview", "Mostrar o texto nas notificações", "Desligado, a notificação só diz que chegou uma mensagem."),
       toggle("overlay.enabled", "Mostrar quem está falando no canto da tela", "Durante uma chamada, com o Angatu Voice em segundo plano, um aviso discreto mostra quem fala."),
       toggle("overlay.transparent", "Fundo transparente nos avisos", "Remove a caixa escura de fundo, exibindo apenas as fotos e os nomes sobre a tela."),
       select("overlay.corner", "Posição do aviso", "", [["tr", "Canto superior direito"], ["tl", "Canto superior esquerdo"], ["br", "Canto inferior direito"], ["bl", "Canto inferior esquerdo"]]));
+  }
+
+  /* ---- notifications ---- */
+
+  const QUIETER = { none: "Sem notificações", mentions: "Só menções" };
+
+  /* The conversations and servers that notify less than everything, as the "notify.chats" setting keeps them. */
+  function quietChats() {
+    let rules = {};
+    try { rules = JSON.parse(value("notify.chats") || "{}") || {}; } catch (e) { console.warn("broken notification rules", e); }
+    return Object.entries(rules).filter(([, level]) => QUIETER[level]).map(([id, level]) => {
+      const name = AV.chatName(id);
+      return { id, level, name: name || (id.startsWith("s_") ? "Servidor de que você não participa" : "Conversa fora da sua lista"), unknown: !name };
+    }).sort((a, b) => Number(a.unknown) - Number(b.unknown) || a.name.localeCompare(b.name, "pt-BR"));
+  }
+
+  function quietRow(item) {
+    return E("div", { class: "row !flex-nowrap" },
+      E("div", { class: "min-w-0 flex-1" }, E("div", { class: "truncate font-semibold" }, item.name),
+        E("small", { class: "block text-muted" }, QUIETER[item.level]), item.unknown && E("small", { class: "mono block truncate text-faint" }, item.id)),
+      E("button", { class: "btn flex-none", "aria-label": "Reativar as notificações de " + item.name,
+        onclick: async () => {
+          await AV.notify.set(item.id, "all");
+          await render();
+          // The row left the list: the keyboard goes on to the next one, or back to the tab.
+          const next = panel && (panel.querySelector('[data-content] [aria-label^="Reativar"]') || panel.querySelector('[role="tab"][aria-selected="true"]'));
+          if (next) next.focus({ preventScroll: true });
+        } }, "Reativar"));
+  }
+
+  function notificationsTab(body) {
+    const quiet = quietChats();
+    body.append(...[
+      AV.notify.dnd() && E("p", { class: "mb-2 rounded-md border border-line bg-bg1 p-3 text-sm", role: "status" },
+        "Seu status é Não perturbe: balões, toques e sons de mensagem ficam silenciados até você mudar o status."),
+      toggle("notifications", "Notificações do Windows", "Avisa sobre mensagens e entradas quando a janela está em segundo plano."),
+      toggle("privacy.preview", "Mostrar o texto nas notificações", "Desligado, a notificação só diz que chegou uma mensagem."),
+      toggle("notify.sounds", "Sons de mensagens", "Toca um som quando chega mensagem, menção ou conversa privada. Os sons de chamada e os demais ficam na aba Sons."),
+      E("h3", { class: "mt-8 mb-1 font-bold" }, "Conversas e servidores silenciados"),
+      E("p", { class: "mb-2 text-sm text-muted" }, "Para silenciar, use o menu da conversa ou do servidor. Aqui você volta a receber tudo."),
+      quiet.length ? E("div", { class: "card px-4" }, quiet.map(quietRow)) : E("p", { class: "text-muted" }, "Nada silenciado: todas as conversas notificam normalmente."),
+    ].filter(Boolean));
   }
 
   const HOTKEYS = ["ptt", "mic", "deafen", "muteAll", "call", "share", "show"];
@@ -585,37 +625,14 @@
     mode.checked = a.active;
     body.append(row("Modo administrador", a.active ? "Ligado: as ações de moderação aparecem no menu das mensagens e no topo das conversas." : "Desligado: você usa o Angatu Voice como qualquer participante.", E("label", { class: "switch" }, mode, E("span"))));
     if (!a.active) return;
-    const [stats, bans] = await Promise.all([AV.admin("stats", {}), AV.admin("bans", {})]);
-    if (stats) {
-      body.append(E("h3", { class: "mt-6 mb-2 font-bold" }, "Armazenamento do servidor"), E("div", { class: "card p-4" },
-        E("div", { class: "flex justify-between text-sm" }, E("span", {}, "Mensagens (" + (stats.messageCount || 0).toLocaleString("pt-BR") + ")"), E("span", { class: "text-muted" }, AV.bytes(stats.messageBytes || 0))),
-        E("div", { class: "mt-3 flex justify-between text-sm" }, E("span", {}, "Anexos"), E("span", { class: "text-muted" }, AV.bytes(stats.attachmentBytes || 0) + " de " + AV.bytes(stats.attachmentLimit || 0))),
-        E("small", { class: "mt-3 block text-faint" }, "Nenhuma mensagem é apagada sozinha. Só os anexos mais antigos saem quando passam do limite.")),
-      row("Apagar todas as mensagens", "Remove do servidor todas as mensagens e anexos de todas as conversas, para todos. Não dá para desfazer.",
-        E("button", { class: "btn btn-danger", onclick: wipeDialog }, AV.icon("trash", "ic-sm"), "Apagar tudo")));
-    }
-    const list = (bans && bans.bans) || [];
-    body.append(E("h3", { class: "mt-6 mb-2 font-bold" }, "Banidos"), list.length ? E("div", { class: "card px-4" }, list.map((b) => E("div", { class: "row" },
-      E("div", { class: "min-w-0" }, E("div", { class: "font-semibold" }, b.name || b.id), E("small", { class: "text-muted" }, (b.reason ? b.reason + " · " : "") + new Date(b.at).toLocaleString("pt-BR"))),
-      E("button", { class: "btn", onclick: async () => { if (await AV.admin("unban", { id: b.id }, "Banimento removido.")) render(); } }, "Desbanir")))) : E("p", { class: "text-muted" }, "Ninguém está banido."));
+    body.append(row("Painel de administração", AV.state.server
+      ? "Visão geral, pessoas, servidores, denúncias, configurações do servidor, banidos e auditoria."
+      : "Armazenamento do servidor, apagar todas as mensagens e banidos.",
+    E("button", { class: "btn btn-primary", "aria-label": "Abrir o painel de administração", onclick: () => AV.adminPanel.open() },
+      AV.icon("shield", "ic-sm"), "Abrir painel", AV.adminPanel.badge())));
   }
 
-  /* Typing the words is the confirmation: the server refuses the request without them. */
-  function wipeDialog() {
-    const PHRASE = "APAGAR TUDO";
-    const input = E("input", { class: "input", autocomplete: "off", "aria-label": "Confirmação" });
-    AV.modal("Apagar todas as mensagens?", (body) => body.append(
-      E("p", { class: "mb-3 text-sm text-muted" }, "Todas as conversas ficam vazias para todos, com os anexos. Para confirmar, digite ", E("b", {}, PHRASE), "."), input), [
-      { label: "Cancelar", run: (close) => close() },
-      { label: "Apagar tudo", danger: true, run: async (close) => {
-        if (input.value.trim() !== PHRASE) { AV.toast("Digite " + PHRASE + " para confirmar.", "error"); return; }
-        close();
-        const r = await AV.admin("wipe", { confirm: PHRASE });
-        if (r) { AV.toast(AV.plural(r.removed || 0, "mensagem apagada", "mensagens apagadas") + ".", "ok"); render(); }
-      } }]);
-  }
-
-  const TABS = [["app", "Aplicativo", appTab], ["appearance", "Aparência", appearanceTab], ["audio", "Áudio", audioTab], ["sounds", "Sons", soundsTab], ["hotkeys", "Atalhos", hotkeysTab], ["video", "Vídeo", videoTab],
+  const TABS = [["app", "Aplicativo", appTab], ["appearance", "Aparência", appearanceTab], ["notifications", "Notificações", notificationsTab], ["audio", "Áudio", audioTab], ["sounds", "Sons", soundsTab], ["hotkeys", "Atalhos", hotkeysTab], ["video", "Vídeo", videoTab],
     ["network", "Rede", networkTab], ["admin", "Administração", adminTab], ["update", "Atualizações", updateTab], ["about", "Sobre", aboutTab]];
 
   function letGo() {
@@ -662,36 +679,41 @@
     render();
   }
 
-  /* The tabs are one stop for Tab; the arrows move between them. */
-  function onTabKey(e) {
+  /* A list of tabs is one stop for Tab; the arrows move between them, here and in the administrator's panel. */
+  AV.tabKeys = function (e, ids, selected, go) {
     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
     if (!step && e.key !== "Home" && e.key !== "End") return;
     e.preventDefault();
-    const at = TABS.findIndex((t) => t[0] === current);
-    const next = e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : (at + step + TABS.length) % TABS.length;
-    open(TABS[next][0]);
-    panel.querySelector('[data-tab="' + TABS[next][0] + '"]').focus();
+    const at = ids.indexOf(selected);
+    go(ids[e.key === "Home" ? 0 : e.key === "End" ? ids.length - 1 : (at + step + ids.length) % ids.length]);
+  };
+
+  const onTabKey = (e) => AV.tabKeys(e, TABS.map((t) => t[0]), current, (id) => {
+    open(id);
+    panel.querySelector('[data-tab="' + id + '"]').focus();
+  });
+
+  function close() {
+    if (!panel) return;
+    letGo();
+    // A size dragged but never saved goes back to the stored one.
+    AV.display.apply(AV.state.settings);
+    panel.remove();
+    panel = null;
+    release();
   }
 
   AV.openSettings = function (tab) {
     if (panel) return;
     current = tab || "app";
-    const close = () => {
-      if (!panel) return;
-      letGo();
-      // A size dragged but never saved goes back to the stored one.
-      AV.display.apply(AV.state.settings);
-      panel.remove();
-      panel = null;
-      release();
-    };
     const closeButton = (cls) => E("button", { class: "btn btn-ghost btn-icon " + cls, title: "Fechar (Esc)", "aria-label": "Fechar configurações", onclick: close }, AV.icon("x"));
     panel = E("div", { class: "fixed inset-0 z-40 flex flex-col bg-bg0 pt-[env(safe-area-inset-top)] md:flex-row", role: "dialog", "aria-modal": "true", "aria-label": "Configurações" },
       E("div", { class: "flex flex-none items-center justify-between border-b border-line bg-bg1 py-1 pl-4 pr-2 md:hidden" },
         E("div", { class: "text-base font-bold" }, "Configurações"), closeButton("")),
       E("nav", { class: "flex flex-none gap-1 overflow-x-auto border-b border-line bg-bg1 p-2 md:w-56 md:flex-col md:overflow-y-auto md:border-b-0 md:border-r md:p-3 lg:w-64", role: "tablist", "aria-label": "Seções das configurações", onkeydown: onTabKey },
         E("div", { class: "hidden px-3 pb-2 pt-3 text-xs font-bold uppercase tracking-wider text-faint md:block", "aria-hidden": "true" }, "Configurações"),
-        TABS.map(([id, label]) => E("button", { class: "tab flex-none whitespace-nowrap", role: "tab", dataset: { tab: id }, onclick: () => open(id) }, label))),
+        TABS.map(([id, label]) => E("button", { class: "tab flex-none whitespace-nowrap", role: "tab", dataset: { tab: id }, onclick: () => open(id) },
+          label, id === "admin" && AV.adminPanel.badge()))),
       E("div", { class: "relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] pt-4 md:p-10 md:pr-16", "data-content": "" }),
       closeButton("absolute right-4 top-4 max-md:hidden"));
     document.getElementById("overlay-root").append(panel);
@@ -700,6 +722,7 @@
     panel.querySelector('[data-tab="' + current + '"]').focus();
   };
 
+  AV.closeSettings = close;
   AV.refreshSettings = function () { if (panel) render(); };
   AV.settingsOpen = () => !!panel;
 })();

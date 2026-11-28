@@ -50,11 +50,21 @@
   const me = () => AV.state.me;
   const isDm = (c) => c.startsWith("dm:");
   const peerOf = (id) => AV.state.peers.find((p) => p.id === id);
-  const nameOf = (id) => (id === me().id ? me().name : (peerOf(id) || { name: "Participante" }).name);
+  // In a channel the nickname of that server comes first; `fallback` is the name the message itself carries.
+  const nameOf = (id, fallback) => AV.people.name(id, chat, fallback);
   const adminOn = () => !!(me().admin && me().admin.active);
+  const modern = () => AV.spaces.modern();
   /* The author edits their own; an administrator in admin mode edits anyone's. The server checks the same rule. */
   const canEdit = (m) => m.from === me().id || adminOn();
-  const fmt = { me: null, nameOf, openLink: (url) => AV.openLink(url) };
+  const canDelete = (m) => canEdit(m) || AV.spaces.mayDelete(m);
+  const canPin = (c) => adminOn() || AV.spaces.mayPin(c);
+  const mutedUntil = () => (me().mutedUntil > Date.now() ? me().mutedUntil : 0);
+  /* Why nothing can be written here, or null: silenced everywhere, or what the channel's server says. */
+  const blocked = () => (mutedUntil() ? { text: "Você está silenciado até " + AV.moment(mutedUntil()) + ".", until: mutedUntil() } : AV.spaces.blocked(chat));
+  const maxUpload = () => Math.min(MAX_FILE_BYTES, (AV.state.server && AV.state.server.maxUploadBytes) || MAX_FILE_BYTES);
+  const megabytes = (bytes) => Math.floor(bytes / 1048576) + " MB";
+  const fmt = { me: null, nameOf: (id) => nameOf(id), openLink: (url) => AV.openLink(url) };
+  const profileOf = (id) => AV.openProfileCard(id, { chat });
 
   function state(c) {
     if (!states.has(c)) states.set(c, { msgs: [], hasOlder: false, hasNewer: false, loaded: false, error: null, anchor: null, unreadFrom: null });
@@ -190,7 +200,14 @@
     }
   }
 
-  async function load(c) {
+  // Whoever needs the page of a conversation (a jump to one of its messages) waits on the same request.
+  function load(c) {
+    const s = state(c);
+    s.loading = fetchLatest(c);
+    return s.loading;
+  }
+
+  async function fetchLatest(c) {
     const s = state(c);
     s.error = null;
     try {
@@ -229,6 +246,8 @@
     if (!s.loaded || s.hasNewer) return;
     try {
       const msgs = await page(c, { after: String(lastSeq(s)), limit: "100" });
+      // A jump to an older message may have moved the window while this was on its way.
+      if (s.hasNewer) return;
       if (msgs.length === 100) { await load(c); return; }
       appendLive(c, s, msgs);
       if (c === chat && msgs.length) render();
@@ -273,13 +292,22 @@
     } catch (e) { AV.fail(e); } finally { busyNewer = false; }
   }
 
-  async function jumpTo(id, seq) {
-    const s = state(chat);
+  /* Shows one message, opening its conversation first when `target` is another one (search results come from any). */
+  async function jumpTo(id, seq, target) {
+    if (target && target !== chat) AV.selectChat(target);
+    const here = chat;
+    if (target && here !== target) return;
+    const s = state(here);
+    // The latest page may still be on its way: it would otherwise replace the window and scroll to the end afterwards.
+    await s.loading;
+    if (chat !== here) return;
     let node = document.querySelector('.msg[data-id="' + CSS.escape(id) + '"]');
     if (!node && seq) {
       try {
-        const msgs = await page(chat, { around: String(seq) });
+        const msgs = await page(here, { around: String(seq) });
+        if (chat !== here) return;
         s.msgs = msgs;
+        s.loaded = true;
         s.hasOlder = true;
         s.hasNewer = true;
         render();
@@ -376,11 +404,16 @@
   }
 
   function intro() {
-    const title = isDm(chat) ? nameOf(chat.slice(3)) : (AV.state.groups.find((g) => g.id === chat) || { name: "conversa" }).name;
+    const channel = AV.spaces.channel(chat);
+    const voice = !!channel && channel.type === "voice";
+    const title = channel ? (voice ? "" : "#") + channel.name : isDm(chat) ? nameOf(chat.slice(3)) : (AV.state.groups.find((g) => g.id === chat) || { name: "conversa" }).name;
+    const icon = channel ? (voice ? "volume" : "hash") : chat === "publico" ? "network" : "users";
+    const beginning = isDm(chat) ? "Este é o começo da sua conversa com " + title + "." : "Este é o começo da conversa " + (voice ? "do canal de voz " : "em ") + title + ".";
     return E("div", { class: "chat-intro" },
-      isDm(chat) ? AV.avatar(chat.slice(3), title, "avatar-lg") : E("div", { class: "chat-intro-icon" }, AV.icon(chat === "publico" ? "network" : "users", "!h-7 !w-7")),
-      E("div", { class: "text-xl font-bold" }, isDm(chat) ? title : "Bem-vindo a " + title),
-      E("div", { class: "text-muted" }, isDm(chat) ? "Este é o começo da sua conversa com " + title + "." : "Este é o começo da conversa em " + title + "."));
+      isDm(chat) ? AV.avatar(chat.slice(3), title, "avatar-lg") : E("div", { class: "chat-intro-icon" }, AV.icon(icon, "!h-7 !w-7")),
+      E("div", { class: "break-words text-xl font-bold" }, isDm(chat) ? title : "Bem-vindo a " + title),
+      E("div", { class: "break-words text-muted" }, beginning),
+      channel && channel.topic && E("div", { class: "selectable break-words text-muted" }, channel.topic));
   }
 
   function render() {
@@ -397,7 +430,7 @@
       nodes.push(s.olderFailed ? fixed("older-failed:" + chat, () => E("div", { class: "chat-more" }, "Não foi possível carregar as mensagens anteriores.",
         E("button", { class: "btn btn-sm", onclick: () => { s.olderFailed = false; render(); loadOlder(); } }, "Tentar de novo")))
         : s.hasOlder ? fixed("older", () => E("div", { class: "chat-more" }, E("div", { class: "spinner", "aria-hidden": "true" }), "Carregando mensagens anteriores…"))
-          : fixed("intro:" + chat, intro));
+          : fixed("intro:" + chat + ":" + JSON.stringify(AV.spaces.channel(chat)), intro));
       let prev = null;
       for (const m of s.msgs) {
         if (!prev || new Date(prev.ts).toDateString() !== new Date(m.ts).toDateString()) {
@@ -417,6 +450,8 @@
     const active = document.activeElement;
     const focused = active && active.matches("#msg-list .msg[data-id]") ? active.dataset.id : null;
     AV.place($("msg-list"), nodes);
+    // Authors and quoted people who left the list of peers still get their names and pictures.
+    AV.people.ensure(s.msgs.flatMap((m) => [m.from, m.ref && m.ref.from]));
     if (keep && !s.hasNewer && s.loaded) scrollBottom();
     else if (anchor) holdAnchor(anchor);
     // A focused row that was built again, or moved, keeps the keyboard.
@@ -504,7 +539,7 @@
     const compact = !!(prev && prev.from === m.from && !m.replyTo && m.ts - prev.ts < GROUP_MS
       && new Date(prev.ts).toDateString() === new Date(m.ts).toDateString());
     const key = [compact, m.edited, m.text, JSON.stringify(m.reactions || []), JSON.stringify(m.embeds || []), JSON.stringify(m.attachments || []),
-      JSON.stringify(m.ref || null), m.pinned, editing === m.id, adminOn(), AV.avatarVersion(m.from), nameOf(m.from)].join("|");
+      JSON.stringify(m.ref || null), m.pinned, editing === m.id, adminOn(), modern(), canDelete(m), AV.avatarVersion(m.from), nameOf(m.from, m.name), AV.spaces.nameColor(m.chat, m.from), m.ref ? quotedName(m.chat, m.ref.from) : ""].join("|");
     const cached = rowCache.get(m.id);
     let node;
     if (cached && (cached.key === key || (cached.editing && editing === m.id))) {
@@ -533,26 +568,38 @@
 
   function buildRow(m, compact) {
     const mentioned = (m.mentions || []).includes(me().id) || (m.ref && m.ref.from === me().id && !m.mine);
+    const author = nameOf(m.from, m.name);
     const node = E("div", { class: "msg" + (compact ? " msg-compact" : "") + (mentioned ? " msg-mention" : ""), dataset: { id: m.id }, role: "article", tabindex: -1,
-      "aria-label": nameOf(m.from) + ", " + full(m.ts), onfocus: (e) => { if (e.target === node) markTabStop(node); },
-      oncontextmenu: (e) => { e.preventDefault(); openMenu(m, e.clientX, e.clientY); } },
-    m.replyTo && refBar(m),
+      "aria-label": author + ", " + full(m.ts), onfocus: (e) => { if (e.target === node) markTabStop(node); },
+      oncontextmenu: (e) => { e.preventDefault(); openMenu(m, e.clientX, e.clientY); } });
+    // With a newer server the picture and the name open the profile; with an older one the picture mentions, as before.
+    const picture = () => {
+      const button = E("button", { class: "msg-avatar", "aria-label": (modern() ? "Ver perfil de " : "Mencionar ") + author, onclick: () => (modern() ? profileOf(m.from) : insertMention(m.from)) });
+      button.append(AV.avatar(m.from, author, "", undefined, node));
+      return button;
+    };
+    node.append(...[m.replyTo && refBar(m),
     E("div", { class: "msg-row" },
-      compact ? E("span", { class: "msg-gutter-time", title: full(m.ts) }, AV.time(m.ts))
-        : E("button", { class: "msg-avatar", "aria-label": "Mencionar " + nameOf(m.from), onclick: () => insertMention(m.from) }, AV.avatar(m.from, nameOf(m.from))),
+      compact ? E("span", { class: "msg-gutter-time", title: full(m.ts) }, AV.time(m.ts)) : picture(),
       E("div", { class: "msg-body" },
         !compact && E("div", { class: "msg-head" },
-          E("span", { class: "msg-name" }, m.name && m.from !== me().id && !peerOf(m.from) ? m.name : nameOf(m.from)),
+          // The picture beside it is the keyboard's way in; the name is for the pointer.
+          modern() ? AV.spaces.paint(E("button", { class: "msg-name", type: "button", tabindex: -1, title: "Ver perfil", onclick: () => profileOf(m.from) }, author), AV.spaces.nameColor(m.chat, m.from))
+            : E("span", { class: "msg-name" }, author),
           E("time", { class: "msg-time", datetime: new Date(m.ts).toISOString(), title: full(m.ts) }, AV.day(m.ts) === "Hoje" ? "Hoje às " + AV.time(m.ts) : AV.day(m.ts) + " às " + AV.time(m.ts)),
           m.pinned > 0 && E("span", { class: "msg-pin", title: "Fixada por " + nameOf(m.pinnedBy || m.from) }, AV.icon("pin", "ic-sm"), "Fixada")),
         compact && m.pinned > 0 && E("span", { class: "msg-pin", title: "Fixada por " + nameOf(m.pinnedBy || m.from) }, AV.icon("pin", "ic-sm"), "Fixada"),
+        m.forwarded && E("div", { class: "msg-forwarded" }, AV.icon("forward", "ic-sm"), "Encaminhada"),
         editing === m.id ? editBox(m) : m.text && E("div", { class: "msg-text selectable" }, AV.md.render(m.text, fmt),
           m.edited ? E("span", { class: "msg-edited", title: "Editada em " + full(m.edited) }, " (editada)") : null,
           m.from === me().id && E("span", { class: "tick-slot" })),
         attachmentsOf(m), embedsOf(m), !m.text && m.from === me().id && E("div", { class: "msg-ticks" }, E("span", { class: "tick-slot" })), reactionsOf(m))),
-    toolbar(m));
+    toolbar(m)].filter(Boolean));
     return node;
   }
+
+  // Someone quoted who left every list is still named as their own messages on screen name them.
+  const quotedName = (c, id) => nameOf(id, (state(c).msgs.find((x) => x.from === id) || {}).name);
 
   function refBar(m) {
     const r = m.ref;
@@ -561,7 +608,7 @@
     }
     const text = AV.md.plain(r.text || "", nameOf) || (r.attachments ? "Clique para ver o anexo" : "");
     return E("button", { class: "msg-ref", title: "Ir para a mensagem respondida", onclick: () => jumpTo(r.id, r.seq) },
-      E("span", { class: "msg-ref-line" }), AV.avatar(r.from, nameOf(r.from), "avatar-xs"), E("b", {}, "@" + nameOf(r.from)),
+      E("span", { class: "msg-ref-line" }), AV.avatar(r.from, quotedName(m.chat, r.from), "avatar-xs"), E("b", {}, "@" + quotedName(m.chat, r.from)),
       E("span", { class: "truncate" }, text));
   }
 
@@ -571,10 +618,13 @@
     return E("div", { class: "msg-toolbar card" },
       b("smile", "Adicionar reação", () => openPicker(m)),
       b("reply", "Responder", () => startReply(m)),
+      modern() && b("forward", "Encaminhar", () => AV.social.forward(m)),
       canEdit(m) && m.text && b("edit", "Editar", () => startEdit(m)),
-      (mine || adminOn()) && b("trash", mine ? "Apagar mensagem" : "Apagar mensagem (administrador)", (e) => remove(m, e.shiftKey)),
+      canDelete(m) && b("trash", deleteLabel(m, mine), (e) => remove(m, e.shiftKey)),
       b("more", "Mais opções", (e) => { const r = e.currentTarget.getBoundingClientRect(); openMenu(m, r.left, r.bottom + 4); }));
   }
+
+  const deleteLabel = (m, mine) => (mine || AV.spaces.mayDelete(m) ? "Apagar mensagem" : "Apagar mensagem (administrador)");
 
   function attachmentsOf(m) {
     const list = m.attachments || [];
@@ -738,7 +788,7 @@
     if (!list.length) return null;
     return E("div", { class: "reactions" }, list.map((r) => {
       const mine = (r.users || []).includes(me().id);
-      const who = (r.users || []).slice(0, 12).map(nameOf).join(", ") + (r.count > 12 ? " e mais " + (r.count - 12) : "");
+      const who = (r.users || []).slice(0, 12).map((id) => nameOf(id)).join(", ") + (r.count > 12 ? " e mais " + (r.count - 12) : "");
       return E("button", { class: "react" + (mine ? " on" : ""), "aria-pressed": String(mine), title: who + " reagiu com " + r.emoji, "aria-label": r.emoji + " " + r.count + ": " + who,
         onclick: () => react(m, r.emoji, !mine) }, E("span", { class: "react-emoji" }, r.emoji), E("span", {}, r.count));
     }), E("button", { class: "react react-add", title: "Adicionar reação", "aria-label": "Adicionar reação", onclick: () => openPicker(m) }, AV.icon("smile", "ic-sm")));
@@ -801,14 +851,16 @@
   }
 
   function renderComposer() {
-    const muted = me().mutedUntil > Date.now();
+    const block = chat ? blocked() : null;
+    const closed = !!block;
     const c = $("composer");
-    c.disabled = muted;
-    $("btn-send").disabled = muted;
-    $("btn-attach").disabled = muted;
-    $("btn-mic").disabled = muted;
+    c.disabled = closed;
+    $("btn-send").disabled = closed;
+    $("btn-attach").disabled = closed;
+    $("btn-mic").disabled = closed;
+    $("btn-emoji").disabled = closed;
     syncSendButton();
-    if (muted) c.placeholder = "Você está silenciado até " + new Date(me().mutedUntil).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) + ".";
+    if (block) c.placeholder = block.text;
     AV.fill($("composer-reply"), reply && [
       E("span", { class: "flex-1 truncate" }, "Respondendo a ", E("b", {}, nameOf(reply.from))),
       E("button", { class: "btn btn-ghost btn-icon !h-7 !w-7", title: "Cancelar resposta", "aria-label": "Cancelar resposta", onclick: cancelReply }, AV.icon("x", "ic-sm"))]);
@@ -818,7 +870,7 @@
     renderPanel();
     clearTimeout(mutedTimer);
     // Being silenced ends on its own: the composer opens again at that moment, even without a word from the server.
-    if (muted) mutedTimer = setTimeout(() => { renderComposer(); AV.renderHeaderSoon(); }, Math.min(2 ** 31 - 1, me().mutedUntil - Date.now() + 500));
+    if (block && block.until) mutedTimer = setTimeout(() => { renderComposer(); AV.renderHeaderSoon(); }, Math.min(2 ** 31 - 1, block.until - Date.now() + 500));
   }
 
   let mutedTimer = 0;
@@ -853,6 +905,8 @@
   }
 
   function startReply(m) {
+    const block = blocked();
+    if (block) { AV.toast(block.text); return; }
     reply = { id: m.id, from: m.from, text: m.text, seq: m.seq };
     editing = null;
     renderComposer();
@@ -1058,6 +1112,11 @@
 
   function participants() {
     if (isDm(chat)) return [chat.slice(3)].filter(peerOf);
+    const space = AV.spaces.ofChannel(chat);
+    if (space) {
+      const members = AV.spaces.cachedMembers(space.id) || [];
+      return members.filter((m) => m.id !== me().id).sort((a, b) => Number(b.online) - Number(a.online) || nameOf(a.id).localeCompare(nameOf(b.id), "pt-BR")).map((m) => m.id);
+    }
     const peers = [...AV.state.peers].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
     const inGroup = chat === "publico" ? peers : peers.filter((p) => p.groups.includes(chat) || !p.online);
     return inGroup.map((p) => p.id);
@@ -1154,9 +1213,11 @@
   /* ---- attachments ---- */
 
   function addFiles(list) {
+    const block = blocked();
+    if (block) { AV.toast(block.text); return; }
     for (const file of list) {
       if (files.length >= MAX_FILES) { AV.toast("No máximo " + MAX_FILES + " anexos por mensagem."); break; }
-      if (file.size > MAX_FILE_BYTES) { AV.toast(file.name + " passa de 25 MB.", "error"); continue; }
+      if (file.size > maxUpload()) { AV.toast(file.name + " passa de " + megabytes(maxUpload()) + ".", "error"); continue; }
       const entry = { name: file.name, size: file.size, status: "preparing", progress: 0, preview: null };
       files.push(entry);
       prepare(entry, file);
@@ -1187,7 +1248,7 @@
       entry.size = ready.size;
       entry.type = ready.type;
       if (ready.type.startsWith("image/")) entry.preview = URL.createObjectURL(ready);
-      if (ready.size > MAX_FILE_BYTES) throw new Error("Passa de 25 MB.");
+      if (ready.size > maxUpload()) throw new Error("Passa de " + megabytes(maxUpload()) + ".");
       entry.status = "uploading";
       renderFiles();
       entry.att = await upload(ready, (p) => { entry.progress = p; if (files.includes(entry)) renderFiles(); }, entry);
@@ -1238,15 +1299,20 @@
       image && [...imageItems(image, images), sep()],
       item("smile", "Adicionar reação", () => openPicker(m)),
       item("reply", "Responder", () => startReply(m)),
+      modern() && item("forward", "Encaminhar", () => AV.social.forward(m)),
       canEdit(m) && m.text && item("edit", mine ? "Editar mensagem" : "Editar mensagem (administrador)", () => startEdit(m)),
-      item("pin", m.pinned ? "Desafixar mensagem" : "Fixar mensagem", () => pinMessage(m, !(m.pinned > 0))),
+      canPin(m.chat) && item("pin", m.pinned ? "Desafixar mensagem" : "Fixar mensagem", () => pinMessage(m, !(m.pinned > 0))),
       m.text && item("copy", "Copiar texto", () => navigator.clipboard.writeText(AV.md.plain(m.text, nameOf)).then(() => AV.toast("Texto copiado.", "ok"))),
       item("copy", "Copiar ID da mensagem", () => navigator.clipboard.writeText(m.id).then(() => AV.toast("ID copiado.", "ok"))),
+      !mine && modern() && [sep(),
+        item("user", "Ver perfil", () => profileOf(m.from)),
+        !isDm(m.chat) && !blocked() && item("at", "Mencionar", () => insertMention(m.from)),
+        item("flag", "Denunciar mensagem", () => AV.social.report({ message: m }))],
       !mine && adminOn() && [sep(),
         item("clock", "Silenciar por 10 minutos", () => AV.admin("mute", { id: m.from, minutes: 10 }, nameOf(m.from) + " foi silenciado por 10 minutos.")),
         item("logout", "Expulsar " + nameOf(m.from), () => AV.admin("kick", { id: m.from }, nameOf(m.from) + " foi desconectado.")),
         item("ban", "Banir " + nameOf(m.from), () => AV.banDialog(m.from), true)],
-      (mine || adminOn()) && [sep(), item("trash", "Apagar mensagem", (e) => remove(m, e.shiftKey), true)]], x, y);
+      canDelete(m) && [sep(), item("trash", deleteLabel(m, mine), (e) => remove(m, e.shiftKey), true)]], x, y);
   }
 
   /* ---- image viewer ---- */
@@ -1425,6 +1491,7 @@
       const list = await AV.api("GET", "/api/pins?chat=" + encodeURIComponent(c));
       if (c !== chat) return;
       pinsList = list;
+      AV.people.ensure(list.map((m) => m.from));
     } catch (e) {
       pinsList = { error: e.message };
     }
@@ -1452,11 +1519,19 @@
         AV.icon("pin", "ic-sm text-accent"),
         E("div", { class: "min-w-0 flex-1" },
           E("div", { class: "pin-strip-label" }, "Mensagem fixada" + (list.length > 1 ? " · " + (pinIndex + 1) + " de " + list.length : "")),
-          E("div", { class: "truncate text-sm" }, E("b", {}, nameOf(m.from) + ": "), text))),
+          E("div", { class: "truncate text-sm" }, E("b", {}, nameOf(m.from, m.name) + ": "), text))),
       E("button", { class: "btn btn-ghost btn-sm", title: "Ver todas as mensagens fixadas", onclick: togglePins }, list.length > 1 ? "Ver todas" : "Ver")));
   }
 
+  // The names the pins show, so that a repaint only builds them again when one of those changed.
+  let pinNames = "";
+  const namesInPins = () => (Array.isArray(pinsList) ? pinsList.map((m) => nameOf(m.from, m.name)).join("|") : "");
+  function refreshPins() {
+    if (namesInPins() !== pinNames) renderPins();
+  }
+
   function renderPins() {
+    pinNames = namesInPins();
     const host = $("pins-panel");
     host.classList.toggle("pins-open", pinsOpen);
     if (!pinsOpen) { pinStrip(host); return; }
@@ -1469,13 +1544,13 @@
     else if (!pinsList.length) body = E("div", { class: "p-4 text-sm text-muted" }, "Nenhuma mensagem fixada aqui. Para fixar, use o menu de uma mensagem (botão direito).");
     else {
       body = E("div", { class: "pins-list" }, pinsList.map((m) => E("div", { class: "pin-item" },
-        AV.avatar(m.from, nameOf(m.from), "avatar-sm"),
+        AV.avatar(m.from, nameOf(m.from, m.name), "avatar-sm"),
         E("div", { class: "min-w-0 flex-1" },
-          E("div", { class: "flex items-baseline gap-2" }, E("b", { class: "truncate" }, nameOf(m.from)), E("small", { class: "msg-time" }, AV.day(m.ts) + " às " + AV.time(m.ts))),
+          E("div", { class: "flex items-baseline gap-2" }, E("b", { class: "truncate" }, nameOf(m.from, m.name)), E("small", { class: "msg-time" }, AV.day(m.ts) + " às " + AV.time(m.ts))),
           E("div", { class: "pin-text" }, AV.md.plain(m.text || "", nameOf) || ((m.attachments || []).length ? "Anexo: " + m.attachments.map((a) => a.name).join(", ") : ""))),
         E("div", { class: "flex flex-none gap-1" },
           E("button", { class: "btn btn-sm", onclick: () => jumpTo(m.id, m.seq) }, "Ir"),
-          E("button", { class: "btn btn-ghost btn-icon !h-7 !w-7", title: "Desafixar", "aria-label": "Desafixar mensagem", onclick: () => pinMessage(m, false) }, AV.icon("x", "ic-sm"))))));
+          canPin(chat) && E("button", { class: "btn btn-ghost btn-icon !h-7 !w-7", title: "Desafixar", "aria-label": "Desafixar mensagem", onclick: () => pinMessage(m, false) }, AV.icon("x", "ic-sm"))))));
     }
     AV.fill(host, head, body);
   }
@@ -1494,9 +1569,19 @@
     if (c === chat) { render(); renderComposer(); }
   }
 
+  /* The line the conversation list shows: the newest message heard of, kept beside what the app sent with the state. */
+  function remember(m) {
+    const recent = AV.state.recent || (AV.state.recent = {});
+    const held = recent[m.chat];
+    if (held && held.ts > m.ts) return;
+    recent[m.chat] = { from: m.from, name: m.name, text: (m.text || "").slice(0, 80), ts: m.ts, attachments: (m.attachments || []).length };
+    AV.renderNav();
+  }
+
   function onNew(m) {
     const s = states.get(m.chat);
     const here = m.chat === chat;
+    remember(m);
     if (!m.mine) {
       const t = typing.get(m.chat);
       if (t && t.delete(m.from)) { AV.renderHeaderSoon(); AV.renderNav(); }
@@ -1510,12 +1595,15 @@
       const mentioned = (m.mentions || []).includes(me().id);
       AV.state.unread[m.chat] = { count: u.count + 1, mentions: u.mentions + (mentioned ? 1 : 0) };
       AV.renderNav();
-      AV.sound(mentioned ? "mention" : isDm(m.chat) ? "direct" : "message");
+      // The same rules as the app's balloons: the conversation's own level, then its server's.
+      if (AV.notify.sounds() && AV.notify.allows(m.chat, mentioned)) AV.sound(mentioned ? "mention" : isDm(m.chat) ? "direct" : "message");
     }
     if (here) { renderSoon(); markRead(); }
   }
 
   function onUpdate(m) {
+    const held = (AV.state.recent || {})[m.chat];
+    if (held && held.ts === m.ts) remember(m);
     const listed = Array.isArray(pinsList) && pinsList.some((p) => p.id === m.id);
     if (m.chat === chat && (m.pinned > 0 || listed)) loadPins();
     states.forEach((s) => {
@@ -1540,12 +1628,12 @@
     AV.on("chat.new", onNew);
     AV.on("chat.update", onUpdate);
     AV.on("chat.delete", ({ chat: c, id }) => { dropMessage(c, id); if (c === chat && Array.isArray(pinsList) && pinsList.some((p) => p.id === id)) loadPins(); });
-    AV.on("chat.cleared", ({ chat: c }) => { states.delete(c); pending.delete(c); if (c === chat) { render(); load(c); } });
+    AV.on("chat.cleared", ({ chat: c }) => { states.delete(c); pending.delete(c); delete (AV.state.recent || {})[c]; AV.renderNav(); if (c === chat) { render(); load(c); } });
     AV.on("chat.typing", onTyping);
     AV.on("chat.receipts", ({ chat: c, receipts: list }) => { applyReceipts(c, list); if (c === chat) renderSoon(); });
-    AV.on("chat.wiped", () => { states.clear(); pending.clear(); rowCache.clear(); AV.state.unread = {}; AV.renderNav(); if (chat) load(chat); });
+    AV.on("chat.wiped", () => { states.clear(); pending.clear(); rowCache.clear(); AV.state.unread = {}; AV.state.recent = {}; AV.renderNav(); if (chat) load(chat); });
     AV.on("chat.read", ({ chat: c }) => { delete AV.state.unread[c]; AV.renderNav(); });
-    AV.on("chat.unread", ({ chats }) => { AV.state.unread = chats; AV.renderNav(); });
+    AV.on("chat.unread", ({ chats, recent }) => { AV.state.unread = chats; if (recent) AV.state.recent = recent; AV.renderNav(); });
     AV.on("chat.muted", ({ until }) => { me().mutedUntil = until; renderComposer(); });
     AV.on("admin", (a) => { me().admin = a; rowCache.clear(); render(); });
     /* After a reconnection the server's copy wins: other conversations reload when opened, this one catches up now. */
@@ -1617,10 +1705,17 @@
     typingIn: (c) => [...((typing.get(c) || new Map()).values())].filter((t) => t.until > Date.now()).map((t) => t.name),
     togglePins,
     pinsOpen: () => pinsOpen,
-    placeholder: (text) => { if (!(me().mutedUntil > Date.now())) $("composer").placeholder = text; },
+    placeholder: (text) => { if (!blocked()) $("composer").placeholder = text; },
     keepPosition,
     // After a change of type size or density.
     refit: () => { autosize(); if (atBottom && chat) scrollBottom(); },
     reset: (c) => { states.delete(c); pending.delete(c); },
+    jumpTo,
+    accept: (m) => accept(m, renderSoon),
+    mention: insertMention,
+    // What may be done here changed (permissions, a silence): the box and the rows follow.
+    permissions: () => { if (chat) { renderComposer(); renderSoon(); } },
+    // Names, colours and pictures arrive after the rows were drawn; only the rows that change are built again.
+    refresh: () => { if (chat) { renderSoon(); AV.frame("pins", refreshPins); } },
   };
 })();
