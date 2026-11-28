@@ -1,5 +1,5 @@
 "use strict";
-/* Voice over WebRTC through the server's TURN relay, and shared screens through the server's stream channel; Java only relays signalling. */
+/* Voice and cameras over WebRTC through the server's TURN relay, and shared screens through the server's stream channel; Java only relays signalling. */
 (function () {
   const peers = new Map();
   const VOICE_BITRATE = 64000;
@@ -46,16 +46,16 @@
   const RESTART_AFTER_MS = 6000;
   const RESET_AFTER_MS = 25000;
   const RESET_JITTER_MS = 5000;
+  // Out of sight this long, a camera stops being sent to this computer: quick glances elsewhere do not make it flap.
+  const UNSEEN_AFTER_MS = 4000;
+  const MAX_STREAM_ID = 64;
 
   const rtc = AV.rtc = {
     room: null, muted: false, deafened: false, muteAll: false, pttDown: false, calling: false,
-    localShare: null, watching: new Set(), selfPreview: false, speaking: {}, onchange: () => {}, onspeaking: () => {}, onstats: () => {},
+    localShare: null, watching: new Set(), selfPreview: false, cameraSelfView: true, speaking: {}, onchange: () => {}, onspeaking: () => {}, onstats: () => {},
   };
   let ctx = null;
   let master = null;
-  let fxUntil = 0;
-  const FX_GAIN = 0.8;
-  const FX_MAX_S = 8;
   let sinkId = "";
   let mic = null;
   let shareAudio = null;
@@ -68,6 +68,14 @@
   let swDecodes = false;
   let hwEncoderCodec = null;
   let hwDecodes = false;
+  // The camera is off until the person confirms it in the preview, and goes off with the call. Its stream id never
+  // changes, so the others can tell its picture apart from a shared screen.
+  const cameraStream = new MediaStream();
+  let camera = null;
+  let cameraTicket = 0;
+  let selfStream = null;
+  let windowAway = AV.display.hidden();
+  let awayTimer = 0;
   let ducked = false;
   let vadTimer = null;
   let statsTimer = null;
@@ -236,12 +244,7 @@
     // Push-to-talk without a key to push would silence the microphone for good, so it only counts once a hotkey exists.
     const ptt = flag("audio.ptt") && !!cfg()["hotkeys.ptt"];
     const open = !rtc.muted && (ptt ? rtc.pttDown : performance.now() < gateOpenUntil || num("audio.sensitivity") >= 100);
-    if (mic.voiceOpen !== open) {
-      mic.voiceOpen = open;
-      mic.voice.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, 0.004);
-    }
-    const enabled = open || performance.now() < fxUntil;
-    if (mic.track.enabled !== enabled) mic.track.enabled = enabled;
+    if (mic.track.enabled !== open) mic.track.enabled = open;
   }
 
   function vadLoop() {
@@ -251,7 +254,7 @@
       const openAt = threshold();
       if (level > openAt) gateOpenUntil = now + GATE_HOLD_MS;
       updateGate();
-      const talking = metered(mic.meter, level, openAt, now) && mic.voiceOpen;
+      const talking = metered(mic.meter, level, openAt, now) && mic.track.enabled;
       if (talking !== !!rtc.speaking[myId()]) {
         setSpeaking(myId(), talking);
         broadcastState();
@@ -352,16 +355,10 @@
     const preRoll = c.createDelay(0.2);
     preRoll.delayTime.value = PRE_ROLL_S;
     const dest = c.createMediaStreamDestination();
-    // The voice and the sound wheel meet here: the voice has its own gate, so a sound goes out even while you are silent or muted.
-    const voice = c.createGain();
-    voice.gain.value = 0;
-    const fx = c.createGain();
     gain.connect(analyser);
     gain.connect(preRoll);
-    preRoll.connect(voice);
-    voice.connect(dest);
-    fx.connect(dest);
-    mic = { gain, analyser, voice, fx, voiceOpen: false, buffer: new Float32Array(analyser.fftSize), track: dest.stream.getAudioTracks()[0], stream: dest.stream, meter: newMeter() };
+    preRoll.connect(dest);
+    mic = { gain, analyser, buffer: new Float32Array(analyser.fftSize), track: dest.stream.getAudioTracks()[0], stream: dest.stream, meter: newMeter() };
     attachMicSource(raw);
     updateGate();
   }
@@ -373,24 +370,6 @@
     mic.source.disconnect();
     mic = null;
   }
-
-  /* A sound from the wheel: heard here and sent with the microphone, up to eight seconds. */
-  rtc.playFx = function (buffer) {
-    const c = audioContext();
-    const src = c.createBufferSource();
-    src.buffer = buffer;
-    const level = c.createGain();
-    level.gain.value = FX_GAIN;
-    src.connect(level);
-    level.connect(master);
-    if (mic) level.connect(mic.fx);
-    const seconds = Math.min(buffer.duration, FX_MAX_S);
-    fxUntil = Math.max(fxUntil, performance.now() + seconds * 1000 + 200);
-    updateGate();
-    src.onended = () => { level.disconnect(); updateGate(); };
-    src.start();
-    src.stop(c.currentTime + seconds);
-  };
 
   rtc.applyInput = function () { if (mic) glide(mic.gain.gain, num("audio.inputVolume") / 100); };
   rtc.switchInput = function () { if (mic) reconnectMic(); };
@@ -404,19 +383,27 @@
     sendChain = sendChain.then(() => AV.api("POST", "/api/call/signal", { room, to: id, kind, data: body })).catch(() => {});
   }
 
-  /* Each connection tells the other side where its encoder should begin; without this it starts near 300 kbps and the first seconds of a share are mush. */
-  function withVideoHints(sdp) {
+  /* Each connection tells the other side where its encoder should begin; without this it starts near 300 kbps and the first seconds of a share are mush.
+     Camera pictures are left alone: a floor of megabits for them would starve the voice on a weak line. */
+  function withVideoHints(sdp, cameras) {
     const is60 = num("video.fps") >= 60;
     const startKbps = is60 ? START_KBPS : 3500;
     const minKbps = is60 ? 1500 : MIN_KBPS;
     const hints = "x-google-start-bitrate=" + startKbps + ";x-google-min-bitrate=" + minKbps;
     const lines = sdp.split("\r\n");
+    const mids = [];
+    let section = -1;
+    for (const line of lines) {
+      if (line.startsWith("m=")) section++;
+      else if (section >= 0 && line.startsWith("a=mid:")) mids[section] = line.slice(6);
+    }
+    section = -1;
     const out = [];
     let inVideo = false;
     let pending = [];
     const flush = () => { pending.forEach((pt) => out.push("a=fmtp:" + pt + " " + hints)); pending = []; };
     for (const line of lines) {
-      if (line.startsWith("m=")) { flush(); inVideo = line.startsWith("m=video"); }
+      if (line.startsWith("m=")) { flush(); section++; inVideo = line.startsWith("m=video") && !cameras.has(mids[section]); }
       if (inVideo && line.startsWith("c=IN IP4")) { out.push(line); out.push("b=AS:16000"); continue; }
       const rtpmap = inVideo && line.match(/^a=rtpmap:(\d+) (VP8|VP9|AV1)\//);
       const fmtp = inVideo && line.match(/^a=fmtp:(\d+) /);
@@ -434,7 +421,7 @@
 
   function sendDescription(p) {
     const d = p.pc.localDescription;
-    if (d) signal(p.id, d.type, { type: d.type, sdp: withVideoHints(d.sdp) });
+    if (d) signal(p.id, d.type, { type: d.type, sdp: withVideoHints(d.sdp, cameraMids(p)) });
   }
 
   function preferCodecs(transceiver) {
@@ -470,8 +457,11 @@
       id, pc, sid: crypto.randomUUID(), remoteSid: null, polite: myId() > id, makingOffer: false, ignoreOffer: false, pendingCandidates: [],
       audios: new Map(), videos: new Map(), share: null, wantsShare: false, counters: null, channel: null, state: null, voice: newMeter(), stats: null,
       level: 0, levelAt: 0, pressure: 0, upHold: UP_HOLD_MS, calmSince: 0, troubleSince: 0, restartedAt: 0,
+      cam: null, camTrack: null, wantsCamera: false, camLevel: 0, camAt: 0, camPressure: 0, camUpHold: UP_HOLD_MS, camCalmSince: 0,
+      tuning: Promise.resolve(), unseen: false, unseenTimer: 0, gone: null, abandon: null,
       resetAfter: RESET_AFTER_MS + Math.random() * RESET_JITTER_MS,
     };
+    p.gone = new Promise((resolve) => { p.abandon = resolve; });
     peers.set(id, p);
     const peer = p;
     pc.onnegotiationneeded = async () => {
@@ -488,6 +478,7 @@
     pc.onicecandidate = (e) => {
       if (e.candidate) signal(id, "candidate", e.candidate.toJSON());
     };
+    pc.onsignalingstatechange = () => { if (pc.signalingState === "stable") tuneCamera(peer); };
     pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
       if (state === "failed" || state === "disconnected") {
@@ -511,7 +502,7 @@
       else {
         preferCodecs(e.transceiver);
         if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = VIDEO_JITTER_MS;
-        attachVideo(peer, e.track, stream);
+        attachVideo(peer, e.track, stream, e.transceiver.mid);
       }
     };
     peer.channel = pc.createDataChannel("av-state", { negotiated: true, id: STATE_CHANNEL_ID });
@@ -528,7 +519,8 @@
     try { o = JSON.parse(raw); } catch (e) { return; }
     const previous = p.state;
     const viewers = Array.isArray(o.vw) ? o.vw.filter((id) => typeof id === "string").slice(0, 64) : [];
-    p.state = { speaking: o.s === 1, muted: o.m === 1, deafened: o.d === 1, sharing: o.v === 1, stream: typeof o.vh === "string" ? o.vh : "", viewers, at: performance.now() };
+    p.state = { speaking: o.s === 1, muted: o.m === 1, deafened: o.d === 1, sharing: o.v === 1, stream: typeof o.vh === "string" ? o.vh : "", viewers, at: performance.now(),
+      camera: o.c === 1, cameraStream: typeof o.cs === "string" ? o.cs.slice(0, MAX_STREAM_ID) : "" };
     const decodes = o.h === 1;
     const soft = o.x === 1;
     if (decodes !== p.decodesOnCard || soft !== p.decodesSoft) {
@@ -540,7 +532,12 @@
     openCardReceiver(p);
     const wants = o.w === 1;
     let changed = !previous || previous.muted !== p.state.muted || previous.deafened !== p.state.deafened
-      || previous.sharing !== p.state.sharing || previous.viewers.join() !== viewers.join();
+      || previous.sharing !== p.state.sharing || previous.camera !== p.state.camera || previous.viewers.join() !== viewers.join();
+    // Only apps that show cameras ever ask for one, so older ones never get a second picture they would take for a screen.
+    const wantsCamera = o.cw === 1;
+    const crowdChanged = wantsCamera !== p.wantsCamera || !previous || previous.camera !== p.state.camera;
+    if (wantsCamera !== p.wantsCamera) { p.wantsCamera = wantsCamera; feedCamera(p); }
+    if (crowdChanged) fitCamera();
     if (previous && previous.sharing && !p.state.sharing) { rtc.watching.delete(p.id); AV.sound("streamStop"); }
     if (previous && !previous.sharing && p.state.sharing) AV.sound("streamStart");
     if (wants !== p.wantsShare) {
@@ -560,7 +557,9 @@
 
   function sendState(p) {
     try {
-      const o = { s: rtc.speaking[myId()] ? 1 : 0, m: rtc.muted ? 1 : 0, d: rtc.deafened ? 1 : 0, w: rtc.watching.has(p.id) ? 1 : 0 };
+      const o = { s: rtc.speaking[myId()] ? 1 : 0, m: rtc.muted ? 1 : 0, d: rtc.deafened ? 1 : 0, w: rtc.watching.has(p.id) ? 1 : 0, cs: cameraStream.id };
+      if (camera) o.c = 1;
+      if (receivesCameras() && !p.unseen && !windowAway) o.cw = 1;
       if (hwDecodes && !p.noCard) o.h = 1;
       if (swDecodes && !p.noCard) o.x = 1;
       if (rtc.localShare) {
@@ -705,10 +704,15 @@
     return { height: Math.min(720, t.height), fps: Math.min(30, t.fps), bitrate: Math.min(2500000, t.bitrate) };
   }
 
-  function attachVideo(p, track, stream) {
-    p.videos.set(track.id, stream);
+  function attachVideo(p, track, stream, mid) {
+    p.videos.set(track.id, { stream, mid });
     rtc.onchange();
   }
+
+  /* Two pictures can come from one person: the camera is told apart by the stream id its state announces. */
+  const isCamera = (p, video) => !!p.state && video.stream.id === p.state.cameraStream;
+  const screenVideo = (p) => [...p.videos.values()].find((video) => !isCamera(p, video));
+  const cameraVideo = (p) => [...p.videos.values()].find((video) => isCamera(p, video));
 
   function dropTrack(p, track) {
     const a = p.audios.get(track.id);
@@ -721,6 +725,7 @@
     if (!p) return;
     p.audios.forEach((a) => { a.source.disconnect(); a.keepAlive.srcObject = null; });
     closeCardReceiver(p);
+    clearTimeout(p.unseenTimer);
     // Nobody left to watch: an encoder stops instead of filling the server with frames nobody gets.
     if (hwSender) {
       hwSender.remove(id);
@@ -731,9 +736,11 @@
       if (swSender.empty()) { swSender.stop(); swSender = null; }
     }
     p.pc.close();
+    p.abandon();
     peers.delete(id);
     rtc.watching.delete(id);
     setSpeaking(id, false);
+    fitCamera();
     rtc.onchange();
   }
 
@@ -758,6 +765,11 @@
     if (p && kind === "answer" && data.ack && data.ack !== p.sid) return;
     p = p || ensurePeer(from);
     if (data.sid) p.remoteSid = data.sid;
+    // A step of a connection closed meanwhile never settles; the signals after it must not wait for it for good.
+    await Promise.race([negotiate(p, kind, data), p.gone]);
+  }
+
+  async function negotiate(p, kind, data) {
     const pc = p.pc;
     try {
       if (kind === "candidate") {
@@ -876,15 +888,19 @@
     vadTimer = setInterval(vadLoop, VAD_TICK_MS);
     statsTimer = setInterval(statsTick, STATS_TICK_MS);
     // Calling an empty room is announced by the ringback itself; a chime on top of it would only blur the first ring.
-    if (others.length || cfg()["sounds.ring"] !== "true") AV.sound("join");
+    if (others.length || cfg()["sounds.ring"] !== "true") AV.sound(voiceChannel(room) ? "voiceJoin" : "join");
     if (!others.length) startCalling();
     rtc.onchange();
   }
 
-  rtc.leave = async function (endCue = "leave") {
+  /* A voice channel of a server (its id starts with c_) has cues of its own. */
+  const voiceChannel = (room) => room.startsWith("c_");
+
+  rtc.leave = async function (endCue) {
     const room = rtc.room;
     if (!room) return;
     stopCalling();
+    rtc.stopCamera();
     if (rtc.localShare) rtc.stopShare(true);
     peers.forEach((p, id) => { signal(id, "bye", {}); });
     [...peers.keys()].forEach(closePeer);
@@ -893,7 +909,7 @@
     closeMic();
     rtc.room = null;
     rtc.pttDown = false;
-    AV.sound(endCue);
+    AV.sound(endCue || (voiceChannel(room) ? "voiceLeave" : "leave"));
     setSpeaking(myId(), false);
     try { await AV.api("POST", "/api/call/state", { room, joined: false }); } catch (e) { AV.fail(e); }
     rtc.onchange();
@@ -1146,7 +1162,7 @@
   rtc.isSharing = (id) => {
     if (id === myId()) return !!rtc.localShare;
     const p = peers.get(id);
-    return !!p && ((p.state && p.state.sharing && performance.now() - p.state.at < STATE_STALE_MS * 2) || p.videos.size > 0);
+    return !!p && ((p.state && p.state.sharing && performance.now() - p.state.at < STATE_STALE_MS * 2) || !!screenVideo(p));
   };
 
   rtc.shareViewers = (id) => {
@@ -1321,6 +1337,7 @@
     shareAudio = system ? shareAudioFrom(system.player, system.stop, "isolated") : buildShareAudio(captured);
     rtc.localShare = new MediaStream(shareAudio ? [video, shareAudio.track] : [video]);
     peers.forEach(openShareFor);
+    fitCamera();
     broadcastState();
     AV.sound("streamStart");
     rtc.onchange();
@@ -1336,6 +1353,7 @@
     stream.getVideoTracks().forEach((t) => t.stop());
     closeShareAudio();
     stopWatchingShareSize();
+    fitCamera();
     broadcastState();
     if (!quiet) AV.sound("streamStop");
     rtc.onchange();
@@ -1389,6 +1407,211 @@
       reconfigure(p);
       rtc.onchange();
     }
+  }
+
+  /* ---- camera ---- */
+
+  const receivesCameras = () => cfg()["video.receiveCameras"] !== "false";
+  rtc.receivesCameras = receivesCameras;
+  rtc.cameraOn = () => !!camera;
+
+  /* Every viewer costs a software encoder here and every camera on costs a decoder: a crowded call sends smaller pictures. */
+  function cameraTop() {
+    const viewers = [...peers.values()].filter((p) => p.wantsCamera).length;
+    const cameras = (camera ? 1 : 0) + [...peers.values()].filter((p) => p.state && p.state.camera).length;
+    const crowd = viewers >= 7 || cameras >= 9 ? 3 : viewers >= 5 || cameras >= 7 ? 2 : viewers >= 3 || cameras >= 4 ? 1 : 0;
+    // A shared screen on a light computer already takes the processor there is to spare.
+    const busy = rtc.localShare && AV.display.light() ? 2 : 0;
+    return Math.max(AV.camera.ceiling(), crowd, busy);
+  }
+
+  const lowestRung = () => AV.camera.RUNGS.length - 1;
+  const cameraRung = (p) => AV.camera.RUNGS[Math.min(lowestRung(), cameraTop() + p.camLevel)];
+
+  /* The capture itself shrinks with the call, so no pixel is captured that nobody receives. */
+  function fitCamera() {
+    if (!camera) return;
+    const top = cameraTop();
+    if (top === camera.top) { peers.forEach(tuneCamera); return; }
+    camera.top = top;
+    camera.track.applyConstraints(AV.camera.constraints(top))
+      .catch((e) => console.warn("camera size not changed", e))
+      .finally(() => peers.forEach(tuneCamera));
+  }
+
+  /* The camera goes to whoever asks for it, over a transceiver made the first time and kept: turning the camera off
+     and on again, or changing it, never renegotiates. */
+  function feedCamera(p) {
+    const track = camera && p.wantsCamera ? camera.track : null;
+    if (!p.cam) {
+      if (!track || p.pc.signalingState === "closed") return;
+      p.cam = p.pc.addTransceiver("video", { direction: "sendonly", streams: [cameraStream] });
+      preferCodecs(p.cam);
+    }
+    if (p.camTrack === track) return;
+    p.camTrack = track;
+    p.camAt = performance.now();
+    p.camPressure = 0;
+    p.camCalmSince = 0;
+    p.cam.sender.replaceTrack(track).then(() => tuneCamera(p)).catch((e) => console.warn("camera not switched", e));
+  }
+
+  /* One change of the encoder at a time: two at once are refused by the browser. */
+  function tuneCamera(p) {
+    p.tuning = p.tuning.then(() => {
+      const sender = p.cam && p.cam.sender;
+      // During a negotiation the browser refuses the change; it is made again once the connection settles.
+      if (!sender || !sender.track || p.cam.currentDirection === null || p.pc.signalingState !== "stable") return null;
+      const rung = cameraRung(p);
+      const size = sender.track.getSettings();
+      const params = sender.getParameters();
+      const encoding = params.encodings && params.encodings[0];
+      if (!encoding) return null;
+      const scale = Math.max(1, Math.min(size.width || rung.width, size.height || rung.height) / rung.height);
+      if (encoding.maxBitrate === rung.kbps * 1000 && encoding.maxFramerate === rung.fps && encoding.scaleResolutionDownBy === scale) return null;
+      encoding.maxBitrate = rung.kbps * 1000;
+      encoding.maxFramerate = rung.fps;
+      encoding.scaleResolutionDownBy = scale;
+      // The voice goes first: on a short line the camera gives way.
+      encoding.priority = "low";
+      encoding.networkPriority = "low";
+      params.degradationPreference = "balanced";
+      return sender.setParameters(params);
+    }).catch((e) => console.warn("camera quality not applied", e));
+  }
+
+  /* Each viewer steps down and back up alone, as for a shared screen. */
+  function adaptCamera(p, now) {
+    if (!p.camTrack) return;
+    const s = p.stats && p.stats.camera;
+    if (s && now - p.camAt >= SETTLE_MS) {
+      const rung = cameraRung(p);
+      const starving = p.stats.availKbps > 0 && p.stats.availKbps < rung.kbps * 0.6;
+      const slow = s.outFps > 0 && s.outFps < rung.fps * 0.7 && (s.limit === "cpu" || s.limit === "bandwidth");
+      const pressured = starving || slow || s.loss > 0.08 || (p.stats.rtt && p.stats.rtt > 400);
+      p.camPressure = pressured ? p.camPressure + 1 : 0;
+      if (pressured) p.camCalmSince = 0;
+      else if (!p.camCalmSince) p.camCalmSince = now;
+      if (p.camPressure >= PRESSURE_TICKS && cameraTop() + p.camLevel < lowestRung()) {
+        p.camLevel++;
+        // As for the screen: each fall waits longer before climbing again.
+        p.camUpHold = Math.min(p.camUpHold * 2, UP_HOLD_MAX_MS);
+        p.camPressure = 0;
+        p.camAt = now;
+      } else if (p.camLevel > 0 && p.camCalmSince && now - p.camCalmSince >= p.camUpHold) {
+        p.camLevel--;
+        p.camCalmSince = 0;
+        p.camAt = now;
+      }
+    }
+    tuneCamera(p);
+  }
+
+  /* Takes a live track from the preview; called while the camera is on, it changes cameras within the same call. */
+  rtc.startCamera = function (track, device) {
+    if (!rtc.room) { track.stop(); return; }
+    cameraTicket++;
+    const old = camera;
+    // The preview and switchCamera open at the chosen quality; a crowded call then only scales it down.
+    const ceiling = AV.camera.ceiling();
+    camera = { track, device, ceiling, top: ceiling };
+    track.onended = () => {
+      if (!camera || camera.track !== track) return;
+      rtc.stopCamera();
+      AV.toast("A câmera foi desconectada.", "error");
+    };
+    peers.forEach(feedCamera);
+    if (old) { old.track.onended = null; old.track.stop(); }
+    fitCamera();
+    broadcastState();
+    rtc.onchange();
+  };
+
+  rtc.stopCamera = function () {
+    cameraTicket++;
+    if (!camera) return;
+    const { track } = camera;
+    camera = null;
+    selfStream = null;
+    rtc.cameraSelfView = true;
+    peers.forEach(feedCamera);
+    track.onended = null;
+    track.stop();
+    broadcastState();
+    rtc.onchange();
+  };
+
+  async function switchCamera(device) {
+    const ticket = ++cameraTicket;
+    try {
+      const track = await AV.camera.open(device, AV.camera.ceiling());
+      // Turned off, or changed again, while this one was opening.
+      if (ticket !== cameraTicket || !camera) { track.stop(); return; }
+      rtc.startCamera(track, device);
+    } catch (e) {
+      console.warn("camera not changed", e);
+      AV.toast(AV.camera.errorText(e), "error");
+    }
+  }
+
+  /* A camera setting changed: which one, how large, or whether the others' pictures are wanted at all. */
+  rtc.applyCamera = function () {
+    broadcastState();
+    if (camera) {
+      const wanted = cfg()["video.camera"] || "";
+      // A track never grows past the size it was opened at: a higher quality opens the camera again.
+      if (wanted !== camera.device || AV.camera.ceiling() < camera.ceiling) switchCamera(wanted); else fitCamera();
+    }
+    rtc.onchange();
+  };
+
+  rtc.toggleCameraSelfView = function () {
+    rtc.cameraSelfView = !rtc.cameraSelfView;
+    rtc.onchange();
+  };
+
+  /* The interface says which camera pictures someone can see; the others stop being sent after a moment. */
+  rtc.seeCamera = function (id, seen) {
+    const p = peers.get(id);
+    if (!p) return;
+    if (seen) {
+      clearTimeout(p.unseenTimer);
+      p.unseenTimer = 0;
+      if (p.unseen) { p.unseen = false; sendState(p); }
+    } else if (!p.unseen && !p.unseenTimer) {
+      p.unseenTimer = setTimeout(() => { p.unseenTimer = 0; p.unseen = true; sendState(p); }, UNSEEN_AFTER_MS);
+    }
+  };
+
+  AV.display.onVisibility((hidden) => {
+    clearTimeout(awayTimer);
+    if (hidden) awayTimer = setTimeout(() => { windowAway = true; broadcastState(); }, UNSEEN_AFTER_MS);
+    else if (windowAway) { windowAway = false; broadcastState(); }
+  });
+
+  /* For your own picture, the best one being sent, or the capture itself while nobody receives it. */
+  rtc.cameraInfo = function (id) {
+    if (id === myId()) {
+      if (!camera) return null;
+      const sending = [...peers.values()].map((p) => p.stats && p.stats.camera).filter((c) => c && c.outHeight);
+      if (sending.length) {
+        const best = sending.reduce((a, b) => (b.outHeight > a.outHeight ? b : a));
+        return { width: best.outWidth, height: best.outHeight, fps: best.outFps, kbps: best.outKbps };
+      }
+      const size = camera.track.getSettings();
+      return { width: size.width, height: size.height, fps: Math.round(size.frameRate || 0), kbps: 0 };
+    }
+    const p = peers.get(id);
+    const c = p && p.stats && p.stats.camera;
+    return c && c.inHeight ? { width: c.inWidth, height: c.inHeight, fps: c.inFps, kbps: c.inKbps } : null;
+  };
+
+  /* The m-lines of this connection that carry a camera, in either direction. */
+  function cameraMids(p) {
+    const mids = new Set();
+    if (p.cam && p.cam.mid !== null) mids.add(p.cam.mid);
+    p.videos.forEach((video) => { if (isCamera(p, video) && video.mid !== null) mids.add(video.mid); });
+    return mids;
   }
 
   /* ---- connection watch ---- */
@@ -1448,7 +1671,8 @@
 
   async function readStats(p) {
     const report = await p.pc.getStats();
-    const s = { rtt: null, loss: 0, availKbps: 0, limit: "none", codec: "", outWidth: 0, outHeight: 0, outFps: 0, inWidth: 0, inHeight: 0, inFps: 0, inKbps: 0, outKbps: 0, at: performance.now() };
+    const s = { rtt: null, loss: 0, availKbps: 0, limit: "none", codec: "", outWidth: 0, outHeight: 0, outFps: 0, inWidth: 0, inHeight: 0, inFps: 0, inKbps: 0, outKbps: 0, at: performance.now(),
+      camera: { loss: 0, limit: "none", outWidth: 0, outHeight: 0, outFps: 0, outKbps: 0, inWidth: 0, inHeight: 0, inFps: 0, inKbps: 0 } };
     let pair = null;
     report.forEach((r) => { if (r.type === "transport" && r.selectedCandidatePairId) pair = report.get(r.selectedCandidatePairId); });
     if (!pair) report.forEach((r) => { if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") pair = r; });
@@ -1458,26 +1682,45 @@
     }
     // The frame rate comes from the counters over the whole interval: the instant value jumps with every late frame.
     const before = p.counters;
-    const counters = { at: s.at, sent: 0, decoded: 0, bytesSent: 0, bytesReceived: 0 };
+    const counters = { at: s.at, sent: 0, decoded: 0, bytesSent: 0, bytesReceived: 0, camSent: 0, camDecoded: 0, camBytesSent: 0, camBytesReceived: 0 };
+    const cameras = cameraMids(p);
     report.forEach((r) => {
       if (r.kind !== "video") return;
+      // The loss the other side reports belongs to the local stream it received, which is what knows its m-line.
+      const local = r.type === "remote-inbound-rtp" && r.localId ? report.get(r.localId) : r;
+      const cam = !!local && cameras.has(local.mid);
       if (r.type === "outbound-rtp" && r.frameHeight) {
-        counters.sent += r.framesSent || 0;
-        counters.bytesSent += r.bytesSent || 0;
-        s.outWidth = r.frameWidth;
-        s.outHeight = r.frameHeight;
-        s.limit = r.qualityLimitationReason || "none";
-        const codec = report.get(r.codecId);
-        s.codec = codec ? codec.mimeType.replace("video/", "") : "";
+        if (cam) {
+          counters.camSent += r.framesSent || 0;
+          counters.camBytesSent += r.bytesSent || 0;
+          s.camera.outWidth = r.frameWidth;
+          s.camera.outHeight = r.frameHeight;
+          s.camera.limit = r.qualityLimitationReason || "none";
+        } else {
+          counters.sent += r.framesSent || 0;
+          counters.bytesSent += r.bytesSent || 0;
+          s.outWidth = r.frameWidth;
+          s.outHeight = r.frameHeight;
+          s.limit = r.qualityLimitationReason || "none";
+          const codec = report.get(r.codecId);
+          s.codec = codec ? codec.mimeType.replace("video/", "") : "";
+        }
       }
-      if (r.type === "remote-inbound-rtp") s.loss = r.fractionLost || 0;
+      if (r.type === "remote-inbound-rtp") (cam ? s.camera : s).loss = r.fractionLost || 0;
       if (r.type === "inbound-rtp" && r.frameHeight) {
-        counters.decoded += r.framesDecoded || 0;
-        counters.bytesReceived += r.bytesReceived || 0;
-        const codec = report.get(r.codecId);
-        if (!s.codec && codec) s.codec = codec.mimeType.replace("video/", "");
-        s.inWidth = r.frameWidth;
-        s.inHeight = r.frameHeight;
+        if (cam) {
+          counters.camDecoded += r.framesDecoded || 0;
+          counters.camBytesReceived += r.bytesReceived || 0;
+          s.camera.inWidth = r.frameWidth;
+          s.camera.inHeight = r.frameHeight;
+        } else {
+          counters.decoded += r.framesDecoded || 0;
+          counters.bytesReceived += r.bytesReceived || 0;
+          const codec = report.get(r.codecId);
+          if (!s.codec && codec) s.codec = codec.mimeType.replace("video/", "");
+          s.inWidth = r.frameWidth;
+          s.inHeight = r.frameHeight;
+        }
       }
     });
     const viaSoft = !!(swSender && swSender.has(p.id));
@@ -1503,15 +1746,23 @@
     if (before) {
       const seconds = (counters.at - before.at) / 1000;
       if (seconds > 0) {
-        s.outFps = Math.max(0, Math.round((counters.sent - before.sent) / seconds));
-        s.inFps = Math.max(0, Math.round((counters.decoded - before.decoded) / seconds));
-        s.outKbps = Math.max(0, Math.round(((counters.bytesSent - before.bytesSent) * 8) / (seconds * 1000)));
-        s.inKbps = Math.max(0, Math.round(((counters.bytesReceived - before.bytesReceived) * 8) / (seconds * 1000)));
+        const fps = (key) => Math.max(0, Math.round((counters[key] - before[key]) / seconds));
+        const kbps = (key) => Math.max(0, Math.round(((counters[key] - before[key]) * 8) / (seconds * 1000)));
+        s.outFps = fps("sent");
+        s.inFps = fps("decoded");
+        s.outKbps = kbps("bytesSent");
+        s.inKbps = kbps("bytesReceived");
+        s.camera.outFps = fps("camSent");
+        s.camera.inFps = fps("camDecoded");
+        s.camera.outKbps = kbps("camBytesSent");
+        s.camera.inKbps = kbps("camBytesReceived");
       }
     }
     // A paused sender keeps reporting its last size: without frames moving, nothing is on the way.
-    if (!s.outFps) { s.outWidth = 0; s.outHeight = 0; s.outKbps = 0; }
-    if (!s.inFps) { s.inWidth = 0; s.inHeight = 0; s.inKbps = 0; }
+    [s, s.camera].forEach((video) => {
+      if (!video.outFps) { video.outWidth = 0; video.outHeight = 0; video.outKbps = 0; }
+      if (!video.inFps) { video.inWidth = 0; video.inHeight = 0; video.inKbps = 0; }
+    });
     return s;
   }
 
@@ -1527,6 +1778,7 @@
       watchCardPicture(p, now);
       watchRtcPicture(p, now);
       if (rtc.localShare) adaptShare(p, now);
+      adaptCamera(p, now);
     }
     rtc.onstats();
   }
@@ -1539,22 +1791,33 @@
     return { width: best.outWidth, height: best.outHeight, fps: best.outFps, codec: best.codec, kbps: best.outKbps, totalKbps: totalOutKbps };
   };
 
-  /* One tile per person on air. It carries a picture only while it is open: your own preview, or a share you chose to watch. */
+  /* One tile per picture on air. A shared screen carries it only while open (your own preview, or a share you chose
+     to watch); a camera shows as soon as it arrives, unless cameras are not wanted here. */
   let previewStream = null;
   rtc.videoTiles = function () {
     const tiles = [];
     if (rtc.localShare) {
       const video = rtc.localShare.getVideoTracks()[0];
       if (!previewStream || previewStream.getVideoTracks()[0] !== video) previewStream = new MediaStream([video]);
-      tiles.push({ id: myId(), key: "self", local: true, stream: rtc.selfPreview ? previewStream : null });
+      tiles.push({ id: myId(), key: "self", kind: "screen", local: true, stream: rtc.selfPreview ? previewStream : null });
     } else {
       previewStream = null;
     }
     peers.forEach((p) => {
       if (!rtc.isSharing(p.id)) return;
-      const stream = rtc.watching.has(p.id) ? (p.cardReceiver ? p.cardReceiver.stream : [...p.videos.values()][0] || null) : null;
-      tiles.push({ id: p.id, key: "peer:" + p.id, local: false, stream });
+      const screen = screenVideo(p);
+      const stream = rtc.watching.has(p.id) ? (p.cardReceiver ? p.cardReceiver.stream : screen ? screen.stream : null) : null;
+      tiles.push({ id: p.id, key: "peer:" + p.id, kind: "screen", local: false, stream });
     });
+    if (receivesCameras()) peers.forEach((p) => {
+      if (!p.state || !p.state.camera) return;
+      const video = cameraVideo(p);
+      tiles.push({ id: p.id, key: "cam:" + p.id, kind: "camera", local: false, stream: video ? video.stream : null });
+    });
+    if (camera) {
+      if (!selfStream || selfStream.getVideoTracks()[0] !== camera.track) selfStream = new MediaStream([camera.track]);
+      tiles.push({ id: myId(), key: "cam:self", kind: "camera", local: true, stream: rtc.cameraSelfView ? selfStream : null });
+    }
     return tiles;
   };
 
@@ -1564,6 +1827,7 @@
     return {
       room: rtc.room,
       microphone: mic ? { open: mic.track.enabled, device: mic.raw.getAudioTracks()[0].label } : null,
+      camera: camera ? { device: camera.track.label, size: AV.camera.RUNGS[camera.top].id } : null,
       muted: rtc.muted,
       sharing: rtc.localShare ? { systemAudio: shareAudio ? shareAudio.kind : null, ducked, encoder: hwEncoderCodec || (swEncodes ? "vp8 pelo servidor" : "webrtc") } : null,
       decodesOnCard: hwDecodes,
@@ -1574,6 +1838,7 @@
         ice: p.pc.iceConnectionState,
         muted: rtc.isPeerMuted(p.id),
         level: p.level,
+        camera: p.camTrack ? { size: cameraRung(p).id, level: p.camLevel } : null,
         stats: p.stats,
         audio: [...p.audios.values()].map((a) => ({ share: a.share, gain: a.gain.gain.value, level: Number(rms(a.analyser, a.buffer).toFixed(4)) })),
       })),

@@ -1205,7 +1205,7 @@
       if (entry) entry.xhr = xhr;
       xhr.onabort = () => reject(new Error("Envio cancelado."));
       xhr.open("POST", "/api/attachments");
-      xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-File-Name", AV.headerText(file.name));
       // Sent as binary with the real type beside it: a text body would be read by the input filter before the route.
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
       xhr.setRequestHeader("X-File-Type", file.type || "application/octet-stream");
@@ -1510,7 +1510,7 @@
       const mentioned = (m.mentions || []).includes(me().id);
       AV.state.unread[m.chat] = { count: u.count + 1, mentions: u.mentions + (mentioned ? 1 : 0) };
       AV.renderNav();
-      AV.sound(mentioned || isDm(m.chat) ? "mention" : "message");
+      AV.sound(mentioned ? "mention" : isDm(m.chat) ? "direct" : "message");
     }
     if (here) { renderSoon(); markRead(); }
   }

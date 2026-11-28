@@ -2,6 +2,7 @@ package br.com.angatusistemas.voice.services;
 
 import br.com.angatusistemas.lib.database.Saveable;
 import br.com.angatusistemas.voice.entities.Setting;
+import br.com.angatusistemas.voice.utils.SoundEvents;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,6 +23,7 @@ public final class SettingsService {
     private static final Predicate<String> BOOL = v -> v.equals("true") || v.equals("false");
     private static final Pattern HOTKEY = Pattern.compile("|(?:(?:Ctrl|Alt|Shift|Meta)\\+){0,3}[A-Za-z0-9_]{1,12}");
     private static final Pattern DEVICE = Pattern.compile(".{0,200}");
+    private static final String SOUND_EVENTS = "sounds.events";
     private static final Map<String, Rule> RULES = rules();
     private static final Set<String> PRIVATE = Set.of("update.token");
     private static final List<Consumer<Map<String, String>>> LISTENERS = new CopyOnWriteArrayList<>();
@@ -87,6 +89,13 @@ public final class SettingsService {
         return changes;
     }
 
+    /* Rewritten inside the write turn, so a choice saved at the same moment is not lost. Returns what is stored now. */
+    public static String forgetCustomSound(String id) {
+        Setting stored = Saveable.mutate(Setting.class, SOUND_EVENTS,
+                setting -> setting.setValue(SoundEvents.withoutSound(setting.getValue(), id)));
+        return stored == null ? RULES.get(SOUND_EVENTS).defaultValue() : stored.getValue();
+    }
+
     private static Predicate<String> range(int min, int max) {
         return v -> {
             try {
@@ -143,6 +152,10 @@ public final class SettingsService {
         m.put("video.bitrate", new Rule("0", range(0, 50000)));
         m.put("video.systemAudio", new Rule("false", BOOL));
         m.put("video.auto", new Rule("true", BOOL));
+        // The webcam: only which one and how it is sent. Whether it is on is never stored, so it never comes on by itself.
+        m.put("video.camera", new Rule("", DEVICE.asMatchPredicate()));
+        m.put("video.cameraQuality", new Rule("auto", oneOf("auto", "low", "medium", "high")));
+        m.put("video.receiveCameras", new Rule("true", BOOL));
         m.put("hotkeys.ptt", new Rule("", HOTKEY.asMatchPredicate()));
         m.put("hotkeys.mic", new Rule("Ctrl+Shift+M", HOTKEY.asMatchPredicate()));
         m.put("hotkeys.deafen", new Rule("Ctrl+Shift+D", HOTKEY.asMatchPredicate()));
@@ -156,14 +169,9 @@ public final class SettingsService {
         m.put("sounds.enabled", new Rule("true", BOOL));
         m.put("sounds.volume", new Rule("100", range(0, 100)));
         m.put("sounds.ring", new Rule("true", BOOL));
+        m.put(SOUND_EVENTS, new Rule("{}", SoundEvents::valid));
         m.put("ui.lastChat", new Rule("publico", v -> v.length() <= 80));
         m.put("profile.monster", new Rule("", v -> v.matches("[0-9]?")));
-        // The sound wheel: Right Shift held. The names are what the wheel shows; the sounds are recordings under open licences or the person's own files.
-        m.put("soundboard.enabled", new Rule("true", BOOL));
-        String[] names = {"Pato", "Fracasso", "Game over", "Ba-dum-tss", "Aplausos", "Berinjela", "Perdedor", "Vitória"};
-        for (int i = 0; i < names.length; i++) {
-            m.put("soundboard." + i, new Rule(names[i], v -> !v.isBlank() && v.length() <= 24 && v.codePoints().noneMatch(Character::isISOControl)));
-        }
         m.put("ui.trayHintShown", new Rule("false", BOOL));
         return Collections.unmodifiableMap(m);
     }

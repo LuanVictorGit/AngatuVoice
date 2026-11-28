@@ -3,18 +3,9 @@ package br.com.angatusistemas.voice.routes;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import br.com.angatusistemas.lib.AngatuLib;
 import br.com.angatusistemas.lib.gson.GsonAPI;
-import br.com.angatusistemas.voice.Main;
-import br.com.angatusistemas.voice.services.Migrations;
-import br.com.angatusistemas.voice.services.PeerNetwork;
-import br.com.angatusistemas.voice.services.SessionService;
 import com.google.gson.JsonObject;
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import org.junit.jupiter.api.BeforeAll;
@@ -28,29 +19,18 @@ import org.junit.jupiter.api.Test;
  */
 class CallRoutesTest {
 
-    private static final HttpClient HTTP = HttpClient.newHttpClient();
-    private static int port;
-    private static String cookie;
+    private static TestServer server;
 
     @BeforeAll
     static void boot() throws Exception {
-        try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            port = probe.getLocalPort();
-        }
-        Main.configure(port);
-        Migrations.run();
-        new AngatuLib("localhost", port, false);
-        PeerNetwork.start();
-        HttpResponse<String> boot = HTTP.send(HttpRequest.newBuilder(uri("/boot?t=" + SessionService.newBootToken())).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
-        cookie = boot.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+        server = TestServer.start();
     }
 
     @Test
     void decliningRequiresASession() throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(uri("/api/call/decline"))
+        HttpRequest request = HttpRequest.newBuilder(server.uri("/api/call/decline"))
                 .POST(HttpRequest.BodyPublishers.ofString("{\"room\":\"publico\"}")).build();
-        assertEquals(401, HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertEquals(401, TestServer.HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
     }
 
     @Test
@@ -92,20 +72,15 @@ class CallRoutesTest {
     }
 
     private static HttpResponse<String> get(String path) throws IOException, InterruptedException {
-        return HTTP.send(HttpRequest.newBuilder(uri(path)).header("Cookie", cookie).GET().build(), HttpResponse.BodyHandlers.ofString());
+        return server.get(path);
     }
 
     private static HttpResponse<String> post(String path, String body) throws IOException, InterruptedException {
-        return HTTP.send(HttpRequest.newBuilder(uri(path)).header("Cookie", cookie).header("Content-Type", "application/json")
+        return TestServer.HTTP.send(server.request(path).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private static HttpResponse<String> put(String path, String body) throws IOException, InterruptedException {
-        return HTTP.send(HttpRequest.newBuilder(uri(path)).header("Cookie", cookie).header("Content-Type", "application/json")
-                .PUT(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
-    }
-
-    private static URI uri(String path) {
-        return URI.create("http://127.0.0.1:" + port + path);
+        return server.putJson(path, body);
     }
 }

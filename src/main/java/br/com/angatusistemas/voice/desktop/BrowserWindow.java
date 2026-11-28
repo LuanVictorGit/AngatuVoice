@@ -9,6 +9,7 @@ import java.util.List;
 import br.com.angatusistemas.voice.utils.Version;
 
 import br.com.angatusistemas.lib.console.Console;
+import br.com.angatusistemas.voice.services.LiveHub;
 import br.com.angatusistemas.voice.services.SessionService;
 import br.com.angatusistemas.voice.services.SettingsService;
 import br.com.angatusistemas.voice.updater.UpdateService;
@@ -20,6 +21,8 @@ import com.sun.jna.platform.win32.WinUser;
 import java.awt.Dimension;
 import java.awt.Frame;
 import java.awt.Image;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
@@ -97,7 +100,8 @@ final class BrowserWindow {
     void open(boolean startHidden) {
         frame.setIconImage(icon());
         frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-        frame.setMinimumSize(new Dimension(900, 600));
+        // The page adapts from 360 px wide, so the window can sit in a corner beside a game or a document.
+        frame.setMinimumSize(new Dimension(420, 560));
         frame.setSize(1280, 800);
         frame.setLocationRelativeTo(null);
         frame.setExtendedState(restoreState);
@@ -120,6 +124,18 @@ final class BrowserWindow {
             if ((e.getNewState() & Frame.ICONIFIED) == 0) {
                 restoreState = e.getNewState();
             }
+            reportVisibility();
+        });
+        frame.addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentShown(ComponentEvent e) {
+                reportVisibility();
+            }
+
+            @Override
+            public void componentHidden(ComponentEvent e) {
+                reportVisibility();
+            }
         });
         frame.addWindowFocusListener(new java.awt.event.WindowAdapter() {
             @Override
@@ -133,6 +149,8 @@ final class BrowserWindow {
         } else {
             show();
         }
+        // A window started hidden raises no event, and the page has to know from its first connection.
+        SwingUtilities.invokeLater(this::reportVisibility);
         Thread starter = new Thread(this::startBrowser, "av-chromium-start");
         starter.setDaemon(true);
         starter.start();
@@ -146,6 +164,11 @@ final class BrowserWindow {
             Foreground.raise(frame);
             focusBrowser();
         });
+    }
+
+    // Chromium is told not to notice that it is covered or minimised, so the page learns it from here.
+    private void reportVisibility() {
+        LiveHub.windowHidden(!frame.isVisible() || (frame.getExtendedState() & Frame.ICONIFIED) != 0);
     }
 
     private void closeRequested() {

@@ -422,15 +422,6 @@ img.embed-img, .embed-img > img, .embed-img > canvas { display: block; max-width
 .ctx-item.danger:hover { background: var(--av-alert); color: #fff; }
 .ctx-sep { height: 1px; margin: 4px 2px; background: var(--av-line); }
 .ctx-quick { display: flex; justify-content: space-between; padding: 0 2px 4px; margin-bottom: 4px; border-bottom: 1px solid var(--av-line); }
-.sound-wheel { position: fixed; inset: 0; z-index: 10003; display: grid; place-items: center; pointer-events: none; animation: fade var(--av-fast) var(--av-ease); }
-.sound-wheel-svg { width: min(400px, 90vw); height: min(400px, 90vw); pointer-events: auto; filter: drop-shadow(0 12px 32px rgba(0, 0, 0, 0.5)); }
-.sound-slice { fill: rgba(38, 34, 30, 0.94); stroke: rgba(255, 255, 255, 0.08); stroke-width: 1; cursor: pointer; transition: fill var(--av-fast) var(--av-ease); }
-.sound-slice.on { fill: var(--av-accent); }
-.sound-label, .sound-key, .sound-hint { fill: var(--av-ink); font-weight: 700; text-anchor: middle; pointer-events: none; user-select: none; }
-.sound-label { font-size: calc(14px * var(--av-fs)); }
-.sound-key { font-size: calc(11px * var(--av-fs)); fill: var(--av-muted); }
-.sound-label.on, .sound-key.on { fill: var(--av-accentink); }
-.sound-hint { font-size: calc(12px * var(--av-fs)); fill: var(--av-muted); }
 .lightbox { position: fixed; inset: 0; z-index: 10002; display: flex; flex-direction: column; background: rgba(8, 7, 6, 0.94); animation: fade var(--av-normal) var(--av-ease); }
 .lightbox-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px 8px 16px; color: var(--av-ink); background: rgba(15, 14, 13, 0.85); border-bottom: 1px solid var(--av-line); }
 .lightbox-zoom { display: flex; align-items: center; gap: 2px; padding: 0 6px; border-left: 1px solid var(--av-line); border-right: 1px solid var(--av-line); }
@@ -454,15 +445,27 @@ img.embed-img, .embed-img > img, .embed-img > canvas { display: block; max-width
 .stage-bar { display: flex; flex: none; align-items: center; gap: 6px; min-width: 0; }
 .share-offers { display: flex; flex-direction: column; gap: 6px; }
 .share-offer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border: 1px solid var(--av-line); border-radius: var(--av-radius); background: var(--av-bg2); }
-/* Several pictures side by side, as many columns as fit. */
-.stage.grid-view { grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); grid-template-rows: none; grid-auto-rows: minmax(110px, 1fr); overflow-y: auto; }
+/* Several pictures side by side, in the columns the room calls for. */
+.stage.grid-view { grid-template-columns: repeat(var(--av-cols, 1), minmax(0, 1fr)); grid-template-rows: none; grid-auto-rows: minmax(96px, 1fr); overflow-y: auto; }
 .stage.grid-view .tile-video, .stage.grid-view .tile-video.focused { grid-column: auto; grid-row: auto; cursor: pointer; }
+/* Cameras: yourself mirrored, as in a mirror; the picture is never cropped (a face cut off is worse than a black edge),
+   except in the minimised thumbnail; beside the chosen picture they keep their shape; the name stays on the picture. */
+.tile-self video { transform: scaleX(-1); }
+.stage:not(.grid-view, .single) .tile-camera:not(.focused, .fullscreen) { align-self: center; width: 100%; max-height: 100%; aspect-ratio: 16 / 9; }
+.call-view.minimized .tile-camera:not(.fullscreen) video { object-fit: cover; }
+.tile-label { position: absolute; left: 6px; bottom: 6px; max-width: calc(100% - 12px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 8px; border-radius: var(--av-radius-sm); background: rgba(15, 14, 13, 0.78); color: #fff; font-size: calc(12px * var(--av-fs)); font-weight: 600; pointer-events: none; }
+.tile-video:is(.closed, .fullscreen) .tile-label, .call-view.minimized .tile-label { display: none; }
+.camera-preview { position: relative; aspect-ratio: 16 / 9; width: 100%; overflow: hidden; border-radius: var(--av-radius); background: #000; }
+.camera-preview video { display: block; width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
+.camera-preview:not([data-state="live"]) video { visibility: hidden; }
+.camera-preview-note { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center; color: #e8e2db; font-size: calc(13px * var(--av-fs)); font-weight: 600; }
+.camera-preview[data-state="live"] .camera-preview-note { display: none; }
 /* Minimised: a thumbnail of the chosen picture beside its controls, and the conversation takes the column. */
 .call-view.minimized { flex-direction: row; align-items: center; height: auto; }
 .call-view.minimized .stage { display: flex; flex: none; }
 .call-view.minimized .tile-video { display: none; }
 .call-view.minimized .tile-video.focused { display: flex; width: 128px; height: 72px; min-height: 0; cursor: pointer; }
-.call-view.minimized .tile-video:not(.fullscreen) :is(.tile-video-header, .tile-loading, .tile-cover), .call-view.minimized.compact .people, .call-view.minimized .call-status { display: none; }
+.call-view.minimized .tile-video:not(.fullscreen) :is(.tile-video-header, .tile-loading, .tile-cover), .call-view.minimized.compact .people, .call-view.minimized .call-status, .call-view.minimized .share-offers { display: none; }
 .call-view.minimized .stage-bar { flex: 1 1 0; order: 2; flex-wrap: wrap; justify-content: flex-end; }
 .call-status { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--av-muted); animation: calling-breath 1.6s var(--av-ease) infinite alternate; }
 @keyframes calling-breath { from { opacity: 1; } to { opacity: 0.55; } }
@@ -683,7 +686,8 @@ button.chip:hover { background: var(--av-bg2); }
 /* Touch: targets of at least 44px, and nothing that only a hovering pointer could reveal. */
 @media (pointer: coarse) {
   .btn, .tab, .nav-item, .ctx-item, .suggest-item, .input, .ping-chip, .voice-speed, .md-code-copy, .md-file-more, .tile-viewers, button.chip, .brand-mark, .msg-ref, .pin-strip-main { min-height: 44px; }
-  .btn-icon, .emoji-btn, .voice-play, .msg-avatar, .ping-chip { min-width: 44px; min-height: 44px; }
+  .btn-icon, .emoji-btn, .voice-play, .msg-avatar, .ping-chip, .tile-viewers { min-width: 44px; min-height: 44px; }
+  .tile-viewers { justify-content: center; }
   .react { height: auto; min-width: 44px; min-height: 44px; }
   .nav-item, .member-row { min-height: 44px; }
   .switch { width: 52px; height: 44px; }

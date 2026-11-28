@@ -9,7 +9,8 @@
   let callView = null;
   let focusedTile = null;
   let stageMinimised = false;
-  let gridView = false;
+  // null: automatic, which is a grid when there are only cameras.
+  let gridChoice = null;
   let incomingKey = "";
   let linkDown = false;
   let lastUpdateState = "";
@@ -32,8 +33,13 @@
   const nameOf = (id) => (id === me().id ? me().name : (peerOf(id) || { name: "Participante" }).name);
   const adminOn = () => !!(me().admin && me().admin.active);
 
+  // null until the first connection: opening the app connected is not news, coming back after a drop is.
+  let online = null;
   AV.refresh = async function () {
     AV.state = await AV.api("GET", "/api/state");
+    const connected = !!AV.state.net.connected;
+    if (connected && online === false) AV.sound("connected");
+    if (connected || online !== null) online = connected;
     AV.latency = { peers: Object.fromEntries(AV.state.peers.map((p) => [p.id, p.rtt])), at: Date.now() };
     AV.display.apply(AV.state.settings);
     if (AV.conv.current()) AV.conv.refit();
@@ -56,7 +62,9 @@
     if (APPEARANCE.has(key)) { AV.display.apply(AV.state.settings); AV.conv.refit(); }
     if (key.startsWith("audio.")) { AV.rtc.applyOutput(); AV.rtc.applyInput(); }
     if (key === "audio.input") AV.rtc.switchInput();
-    if (key.startsWith("video.")) AV.rtc.applyVideo();
+    // The performance mode also sizes the camera on automatic quality.
+    if (key.startsWith("video.camera") || key === "video.receiveCameras" || key === "ui.performance") AV.rtc.applyCamera();
+    else if (key.startsWith("video.")) AV.rtc.applyVideo();
     if (key === "ui.lastChat") return;
     renderBottom();
   };
@@ -344,8 +352,9 @@
     return { ms, text: ms + " ms", title: "Latência " + AV.pingWord(ms) + ": " + ms + " ms até " + (room ? "a chamada" : "a rede") + ". Clique para ver por pessoa." };
   }
 
-  function pingEntry() {
-    return ["ping", "", () => E("button", { class: "ping-chip max-sm:[&_.mono]:hidden", onclick: latencyDialog })];
+  /* In a call on a phone the controls need the whole bar; the latency stays in the participants list. */
+  function pingEntry(inCall) {
+    return ["ping", String(inCall), () => E("button", { class: "ping-chip max-sm:[&_.mono]:hidden" + (inCall ? " max-sm:!hidden" : ""), onclick: latencyDialog })];
   }
 
   /* Says your screen is on air, how it leaves and how many are watching; your own picture only shows when you open the preview. */
@@ -372,7 +381,7 @@
     if (!share) return;
     const info = AV.rtc.shareInfo();
     const watching = AV.rtc.viewers().length;
-    const mbps = info && info.totalKbps ? (info.totalKbps >= 1000 ? " · " + (info.totalKbps / 1000).toFixed(1) + " Mbps" : " · " + info.totalKbps + " kbps") : "";
+    const mbps = info && info.totalKbps ? " · " + bitrate(info.totalKbps) : "";
     write(share.children[1], String(watching));
     write(share.children[2], "· Transmitindo" + (info ? " · " + info.width + "×" + info.height + " · " + info.fps + " FPS" + mbps : ""));
     attribute(share, "aria-label", "Transmitindo para " + AV.plural(watching, "pessoa", "pessoas") + ". Ver quem assiste");
@@ -473,10 +482,11 @@
         E("span", { class: "me-card-edit max-lg:hidden", "aria-hidden": "true" }, AV.icon("edit", "ic-sm")))],
       ["spacer", "", () => E("div", { class: "flex-1" })],
       shareEntry(),
-      pingEntry(),
+      pingEntry(inCall),
       tool("mic", String(rtc.muted), rtc.muted ? "mic-off" : "mic", rtc.muted ? "Ativar microfone" : "Silenciar microfone", () => rtc.toggleMute(), rtc.muted ? "btn-off" : ""),
       tool("deafen", String(rtc.deafened), rtc.deafened ? "headphones-off" : "headphones", rtc.deafened ? "Ativar áudio" : "Silenciar áudio", () => rtc.toggleDeafen(), rtc.deafened ? "btn-off" : ""),
       tool("screen", !!rtc.localShare + "|" + inCall, "screen", rtc.localShare ? "Parar compartilhamento" : "Compartilhar tela", shareToggle, rtc.localShare ? "btn-live" : "", !inCall),
+      tool("camera", rtc.cameraOn() + "|" + inCall, "camera", rtc.cameraOn() ? "Desligar câmera" : "Ligar câmera", cameraToggle, rtc.cameraOn() ? "btn-live" : "", !inCall),
       inCall && ["leave", "", () => E("button", { class: "btn btn-danger flex-none max-sm:w-11 max-sm:px-0", title: "Desligar", "aria-label": "Desligar", onclick: () => rtc.leave() }, AV.icon("phone-off", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Desligar"))],
       tool("settings", "", "settings", "Configurações", () => AV.openSettings("audio"), "max-md:hidden"),
     ]);
@@ -567,6 +577,12 @@
     ]);
   }
   AV.openProfile = openProfile;
+
+  /* Off at once; on only after the preview, where the person sees the picture and confirms. */
+  function cameraToggle() {
+    if (AV.rtc.cameraOn()) AV.rtc.stopCamera();
+    else AV.camera.dialog();
+  }
 
   async function shareToggle() {
     try {
@@ -681,13 +697,31 @@
     const bar = E("div", { class: "stage-bar" });
     const status = E("div", { class: "call-status hidden", role: "status" });
     const offers = E("div", { class: "share-offers hidden" });
-    // In a narrow panel (a phone, or the side layout) the pictures stack in one column, the chosen one first and large.
-    const stage = E("div", { class: "stage hidden @max-[640px]:auto-rows-[110px] @max-[640px]:grid-cols-1 @max-[640px]:[&:not(.grid-view)]:grid-rows-[100%] @max-[640px]:overflow-y-auto" });
+    // In a narrow panel (a phone, or the side layout) the pictures stack in one column, the chosen one first and large;
+    // the grid takes the columns fitGrid() picks.
+    const stage = E("div", { class: "stage hidden @max-[640px]:[&:not(.grid-view)]:auto-rows-[110px] @max-[640px]:[&:not(.grid-view)]:grid-cols-1 @max-[640px]:[&:not(.grid-view)]:grid-rows-[100%] @max-[640px]:overflow-y-auto" });
     // On a short screen the pictures need the height more than the list of people does.
     const people = E("div", { class: "people" });
     const root = E("div", { class: "call-view @container" }, bar, status, offers, stage, people);
-    return { room, root, bar: AV.keyed(bar), status, offers, offerList: AV.keyed(offers), stage, people, videos: new Map(), tiles: new Map() };
+    gridSize.observe(stage);
+    return { room, root, bar: AV.keyed(bar), status, offers, offerList: AV.keyed(offers), stage, people, videos: new Map(), tiles: new Map(), focus: null, grid: false, gridShape: "", mode: "panel" };
   }
+
+  /* The columns that give each picture, at 16:9, the largest size in the room there is. */
+  function fitGrid() {
+    if (!callView || !callView.grid) return;
+    const { stage } = callView;
+    const count = callView.videos.size;
+    const { clientWidth: width, clientHeight: height } = stage;
+    let columns = 1;
+    let widest = 0;
+    for (let n = 1; n <= count; n++) {
+      const shown = Math.min(width / n, (height / Math.ceil(count / n)) * 16 / 9);
+      if (shown > widest) { widest = shown; columns = n; }
+    }
+    stage.style.setProperty("--av-cols", String(columns));
+  }
+  const gridSize = new ResizeObserver(() => fitGrid());
 
   function iconButton(onclick) {
     return E("button", { class: "btn btn-ghost btn-icon !h-7 !w-7", onclick: (e) => { e.stopPropagation(); onclick(); } });
@@ -709,6 +743,16 @@
     view.root.classList.toggle("waiting", !!stream);
   }
 
+  /* A camera picture scrolled out of sight stops playing, and after a moment stops being sent here. */
+  const sightViews = new WeakMap();
+  const cameraSight = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      const view = sightViews.get(entry.target);
+      if (view) view.onScreen = entry.isIntersecting;
+    });
+    AV.frame("playback", syncPlayback);
+  });
+
   /* Video nodes are created once and only ever updated: rebuilding them on every state change is what made the picture blink. */
   function videoTile(tile) {
     let view = callView.videos.get(tile.key);
@@ -716,15 +760,23 @@
       setVideoStream(view, tile.stream);
       return view;
     }
+    const camera = tile.kind === "camera";
     // Every sound goes through Web Audio, where mute and volume apply; audio from this element would play on top of it.
-    const video = E("video", { autoplay: true, playsinline: true, muted: true, "aria-label": "Tela de " + nameOf(tile.id) });
+    const video = E("video", { autoplay: true, playsinline: true, muted: true, "aria-label": tileName(tile) });
     video.muted = true;
     const title = E("div", { class: "tile-name truncate" });
     const info = E("span", { class: "mono min-w-0 truncate text-muted @max-[640px]:hidden" });
-    const viewers = E("button", { class: "tile-viewers", onclick: (e) => { e.stopPropagation(); viewersDialog(tile.id); } });
     const actions = E("div", { class: "flex flex-none items-center gap-1" });
-    const view0 = { video, title, info, viewers, actions };
-    if (tile.local) {
+    const view0 = { kind: tile.kind, id: tile.id, local: tile.local, video, title, info, actions, onScreen: true };
+    if (!camera) view0.viewers = E("button", { class: "tile-viewers", onclick: (e) => { e.stopPropagation(); viewersDialog(tile.id); } });
+    if (camera) {
+      if (tile.local) {
+        view0.swap = iconButton(() => AV.camera.dialog());
+        view0.preview = iconButton(() => AV.rtc.toggleCameraSelfView());
+        view0.stop = iconButton(() => AV.rtc.stopCamera());
+        actions.append(view0.swap, view0.preview, view0.stop);
+      }
+    } else if (tile.local) {
       view0.preview = iconButton(() => AV.rtc.toggleSelfPreview());
       view0.stop = iconButton(() => AV.rtc.stopShare());
       actions.append(view0.preview, view0.stop);
@@ -744,14 +796,18 @@
     view0.expand = iconButton(() => toggleFullscreen(tile.key));
     actions.append(view0.expand);
     const header = E("div", { class: "tile-video-header" },
-      E("div", { class: "flex min-w-0 items-center gap-2" }, E("span", { class: "live-badge @max-[640px]:hidden" }, "Ao vivo"), title, info, viewers), actions);
+      E("div", { class: "flex min-w-0 items-center gap-2" }, !camera && E("span", { class: "live-badge @max-[640px]:hidden" }, "Ao vivo"), title, info, view0.viewers), actions);
     view0.cover = E("div", { class: "tile-cover" });
-    view0.loading = E("div", { class: "tile-loading", role: "status" }, "Carregando transmissão…");
+    view0.loading = E("div", { class: "tile-loading", role: "status" }, camera ? "Abrindo a câmera…" : "Carregando transmissão…");
+    // The name stays on a camera picture, so people are told apart without pointing at anyone.
+    view0.label = camera && E("div", { class: "tile-label", "aria-hidden": "true" });
     const shape = "@max-[640px]:col-auto @max-[640px]:row-auto @max-[640px]:[&.focused]:-order-1 in-[.minimized]:[@media(max-height:480px)]:!h-14 in-[.minimized]:[@media(max-height:480px)]:!w-24";
-    const root = E("div", { class: "tile tile-video " + shape, dataset: { tile: tile.key }, tabindex: 0,
+    const kind = camera ? (tile.local ? "tile-camera tile-self " : "tile-camera ") : "";
+    // data-peer lets the speaking light reach the camera picture as it does the person.
+    const root = E("div", { class: "tile tile-video " + kind + shape, dataset: camera ? { tile: tile.key, peer: tile.id } : { tile: tile.key }, tabindex: 0,
       onclick: () => chooseTile(tile.key),
       onkeydown: (e) => { if (e.target === root && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); chooseTile(tile.key); } },
-      ondblclick: () => { if (view0.video.srcObject) toggleFullscreen(tile.key); } }, header, video, view0.loading, view0.cover);
+      ondblclick: () => { if (view0.video.srcObject) toggleFullscreen(tile.key); } }, header, video, view0.loading, view0.cover, view0.label);
     // In a window of its own the picture leaves the column to the conversation, and comes back when that window closes.
     video.addEventListener("enterpictureinpicture", () => { stageMinimised = true; renderCall(); });
     video.addEventListener("leavepictureinpicture", () => { stageMinimised = false; redraw("call"); });
@@ -762,6 +818,10 @@
     setVideoStream(view, tile.stream);
     callView.videos.set(tile.key, view);
     callView.stage.append(root);
+    if (camera) {
+      sightViews.set(root, view);
+      cameraSight.observe(root);
+    }
     return view;
   }
 
@@ -771,21 +831,31 @@
     focusedTile = key;
     if (AV.stage.cramped() && !activeFullscreenTile) { toggleFullscreen(key); return; }
     if (stageMinimised) stageMinimised = false;
-    else gridView = false;
+    else gridChoice = false;
     renderCall();
   }
 
   function coverFor(tile) {
     const name = nameOf(tile.id);
+    const button = (cls, icon, label, run) => E("button", { class: "btn " + cls, onclick: (e) => { e.stopPropagation(); run(); } }, AV.icon(icon, "ic-sm"), label);
+    const title = (text) => E("div", { class: "tile-cover-title font-semibold" }, text);
+    if (tile.kind === "camera") {
+      if (!tile.local) return [AV.avatar(tile.id, name, "avatar-lg"), title("Abrindo a câmera de " + name + "…")];
+      return [AV.avatar(tile.id, name, "avatar-lg"), title("Sua câmera está ligada"),
+        E("div", { class: "tile-cover-note text-sm text-muted" }, "Os outros veem você. Só a sua imagem está oculta aqui."),
+        E("div", { class: "tile-cover-actions" },
+          button("", "eye", "Mostrar minha imagem", () => AV.rtc.toggleCameraSelfView()),
+          button("btn-danger", "camera-off", "Desligar câmera", () => AV.rtc.stopCamera()))];
+    }
     if (tile.local) {
-      return [AV.avatar(tile.id, name, "avatar-lg"), E("div", { class: "tile-cover-title font-semibold" }, "Você está transmitindo"),
+      return [AV.avatar(tile.id, name, "avatar-lg"), title("Você está transmitindo"),
         E("div", { class: "tile-cover-note text-sm text-muted" }, "A prévia fica desligada para poupar o computador."),
         E("div", { class: "tile-cover-actions" },
-          E("button", { class: "btn", onclick: (e) => { e.stopPropagation(); AV.rtc.toggleSelfPreview(); } }, AV.icon("eye", "ic-sm"), "Ver minha transmissão"),
-          E("button", { class: "btn btn-danger", onclick: (e) => { e.stopPropagation(); AV.rtc.stopShare(); } }, AV.icon("x", "ic-sm"), "Parar transmissão"))];
+          button("", "eye", "Ver minha transmissão", () => AV.rtc.toggleSelfPreview()),
+          button("btn-danger", "x", "Parar transmissão", () => AV.rtc.stopShare()))];
     }
-    return [AV.avatar(tile.id, name, "avatar-lg"), E("div", { class: "tile-cover-title font-semibold" }, name + " está transmitindo"),
-      E("button", { class: "btn btn-primary", onclick: (e) => { e.stopPropagation(); focusedTile = tile.key; AV.rtc.watch(tile.id, true); } }, AV.icon("eye", "ic-sm"), "Assistir transmissão")];
+    return [AV.avatar(tile.id, name, "avatar-lg"), title(name + " está transmitindo"),
+      button("btn-primary", "eye", "Assistir transmissão", () => { focusedTile = tile.key; AV.rtc.watch(tile.id, true); })];
   }
 
   function viewersDialog(id) {
@@ -811,25 +881,32 @@
       E("span", { class: "tile-viewer-faces @max-[640px]:hidden" }, ids.slice(0, 3).map((v) => AV.avatar(v, nameOf(v), "avatar-xs"))));
   }
 
+  const bitrate = (kbps) => (kbps >= 1000 ? (kbps / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + " Mbps" : kbps ? kbps + " kbps" : "");
+  const pictureLine = (...parts) => parts.filter(Boolean).join(" · ");
+
   function videoInfo(tile) {
     if (!tile.stream) return "";
+    if (tile.kind === "camera") {
+      const info = AV.rtc.cameraInfo(tile.id);
+      return info && info.height ? pictureLine(info.width + "×" + info.height, info.fps + " FPS", bitrate(info.kbps)) : "";
+    }
     if (tile.local) {
       const info = AV.rtc.shareInfo();
-      if (!info) return "";
-      const mbps = info.kbps >= 1000 ? (info.kbps / 1000).toFixed(1) + " Mbps" : (info.kbps ? info.kbps + " kbps" : "");
-      return info.width + "×" + info.height + " · " + info.fps + " FPS" + (mbps ? " · " + mbps : "") + (info.codec ? " · " + info.codec : "");
+      return info ? pictureLine(info.width + "×" + info.height, info.fps + " FPS", bitrate(info.kbps), info.codec) : "";
     }
     const data = AV.rtc.peerStats(tile.id);
-    if (!data || !data.inHeight) return "";
-    const mbps = data.inKbps >= 1000 ? (data.inKbps / 1000).toFixed(1) + " Mbps" : (data.inKbps ? data.inKbps + " kbps" : "");
-    return data.inWidth + "×" + data.inHeight + " · " + data.inFps + " FPS" + (mbps ? " · " + mbps : "") + (data.codec ? " · " + data.codec : "");
+    return data && data.inHeight ? pictureLine(data.inWidth + "×" + data.inHeight, data.inFps + " FPS", bitrate(data.inKbps), data.codec) : "";
   }
+
+  /* A screen being shown comes first; otherwise the first picture with something to show. */
+  const pickFocus = (tiles) => (tiles.find((t) => t.kind === "screen" && t.stream) || tiles.find((t) => t.stream) || tiles[0] || {}).key || null;
 
   function syncVideos(tiles) {
     const keys = new Set(tiles.map((t) => t.key));
     callView.videos.forEach((view, key) => {
       if (keys.has(key)) return;
       if (document.pictureInPictureElement === view.video) document.exitPictureInPicture().catch(() => {});
+      cameraSight.unobserve(view.root);
       view.video.srcObject = null;
       view.root.remove();
       callView.videos.delete(key);
@@ -838,8 +915,6 @@
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       }
     });
-    // The chosen picture stays chosen while it exists; otherwise the first one with something to show.
-    if (!keys.has(focusedTile)) focusedTile = tiles.length ? (tiles.find((t) => t.stream) || tiles[0]).key : null;
     tiles.forEach((tile) => {
       const view = videoTile(tile);
       if (!tile.stream && activeFullscreenTile === tile.key) {
@@ -848,19 +923,29 @@
       }
       const full = activeFullscreenTile === tile.key;
       const open = !!tile.stream;
-      view.root.classList.toggle("focused", tile.key === focusedTile);
+      view.root.classList.toggle("focused", tile.key === callView.focus);
       // Only entering full screen shows the controls; every later redraw (the FPS line updates each second) must not.
       const entering = full && !view.root.classList.contains("fullscreen");
       view.root.classList.toggle("fullscreen", full);
       if (entering) showHud(view.root);
       view.root.classList.toggle("closed", !open);
-      write(view.title, tile.local ? "Sua tela" : "Tela de " + nameOf(tile.id));
+      write(view.title, tileName(tile));
       write(view.info, videoInfo(tile));
-      fillViewers(view.viewers, tile.id);
+      if (view.viewers) fillViewers(view.viewers, tile.id);
+      if (view.label) {
+        write(view.label, tile.local ? "Você" : nameOf(tile.id));
+        view.root.classList.toggle("speaking", !!AV.rtc.speaking[tile.id]);
+      }
       const coverKey = open ? "" : (tile.local ? "self" : "peer") + "|" + nameOf(tile.id) + "|" + AV.avatarVersion(tile.id);
       if (view.coverKey !== coverKey) { view.coverKey = coverKey; AV.fill(view.cover, open ? [] : coverFor(tile)); }
       view.expand.classList.toggle("hidden", !open);
-      if (tile.local) {
+      if (tile.kind === "camera") {
+        if (tile.local) {
+          setIconButton(view.swap, "refresh", "Trocar de câmera", false);
+          setIconButton(view.preview, AV.rtc.cameraSelfView ? "eye-off" : "eye", AV.rtc.cameraSelfView ? "Ocultar minha imagem" : "Mostrar minha imagem", false);
+          setIconButton(view.stop, "camera-off", "Desligar câmera", true);
+        }
+      } else if (tile.local) {
         setIconButton(view.preview, AV.rtc.selfPreview ? "eye-off" : "eye", AV.rtc.selfPreview ? "Ocultar minha transmissão" : "Ver minha transmissão", false);
         setIconButton(view.stop, "x", "Parar transmissão", true);
       } else {
@@ -876,7 +961,10 @@
     callView.stage.classList.toggle("single", tiles.length === 1);
     // The side rail splits its height among the other pictures, two rows at least.
     callView.stage.style.setProperty("--av-rail", String(Math.max(2, tiles.length - 1)));
-    callView.stage.classList.toggle("grid-view", gridView && tiles.length > 1);
+    callView.stage.classList.toggle("grid-view", callView.grid);
+    // The size changes reach fitGrid() by themselves; here only a change of how many pictures there are.
+    const shape = callView.grid + "|" + tiles.length;
+    if (shape !== callView.gridShape) { callView.gridShape = shape; fitGrid(); }
   }
 
   /* Writing the same text again would still count as a change to the page: only what differs is touched. */
@@ -908,20 +996,22 @@
     return view;
   }
 
-  function flagIcon(icon, label) {
-    return E("span", { title: label, "aria-label": label, role: "img" }, AV.icon(icon, "ic-sm text-danger"));
+  function flagIcon(icon, label, tone) {
+    return E("span", { title: label, "aria-label": label, role: "img" }, AV.icon(icon, "ic-sm " + (tone || "text-danger")));
   }
 
   function personFlags(id, self) {
     const rtc = AV.rtc;
     if (self) {
-      return [rtc.localShare && E("span", { class: "live-badge" }, "Ao vivo"), rtc.muted && flagIcon("mic-off", "Seu microfone está silenciado"), rtc.deafened && flagIcon("headphones-off", "Seu áudio está silenciado")];
+      return [rtc.localShare && E("span", { class: "live-badge" }, "Ao vivo"), rtc.cameraOn() && flagIcon("camera", "Sua câmera está ligada", "text-ok"),
+        rtc.muted && flagIcon("mic-off", "Seu microfone está silenciado"), rtc.deafened && flagIcon("headphones-off", "Seu áudio está silenciado")];
     }
     const state = rtc.peerState(id);
     const link = rtc.connectionState(id);
     return [
       state && state.muted && flagIcon("mic-off", "Microfone desligado"),
       state && state.deafened && flagIcon("headphones-off", "Áudio desligado"),
+      state && state.camera && flagIcon("camera", rtc.receivesCameras() ? "Câmera ligada" : "Câmera ligada. Receber câmeras está desligado em Configurações › Vídeo.", "text-ok"),
       rtc.isSharing(id) && E("span", { class: "live-badge" }, "Ao vivo"),
       rtc.isPeerMuted(id) && E("span", { class: "chip !h-5 !px-2 text-danger" }, "Silenciado por você"),
       link !== "connected" && E("span", { class: "chip !h-5 !px-2" }, link === "failed" || link === "disconnected" ? "Reconectando…" : "Conectando…"),
@@ -941,8 +1031,8 @@
     write(view.name, self ? "Você" : label);
     view.root.classList.toggle("speaking", !!rtc.speaking[id]);
     const state = self ? null : rtc.peerState(id);
-    const flagsKey = self ? [!!rtc.localShare, rtc.muted, rtc.deafened].join()
-      : [state && state.muted, state && state.deafened, rtc.isSharing(id), rtc.isPeerMuted(id), rtc.connectionState(id)].join();
+    const flagsKey = self ? [!!rtc.localShare, rtc.cameraOn(), rtc.muted, rtc.deafened].join()
+      : [state && state.muted, state && state.deafened, state && state.camera, rtc.receivesCameras(), rtc.isSharing(id), rtc.isPeerMuted(id), rtc.connectionState(id)].join();
     if (view.flagsKey !== flagsKey) {
       view.flagsKey = flagsKey;
       AV.fill(view.flags, ...personFlags(id, self).filter(Boolean));
@@ -973,29 +1063,32 @@
     if (callView.status.textContent !== sentence) AV.fill(callView.status, calling && AV.icon("phone", "ic-sm"), sentence);
   }
 
-  const screenName = (tile) => (tile.local ? "Sua tela" : "Tela de " + nameOf(tile.id));
+  const tileName = (tile) => (tile.kind === "camera" ? (tile.local ? "Sua câmera" : "Câmera de " + nameOf(tile.id))
+    : tile.local ? "Sua tela" : "Tela de " + nameOf(tile.id));
 
-  /* A share nobody opened takes a line, not the conversation's height. */
+  /* A screen nobody opened, or your own hidden picture, takes a line, not the conversation's height. */
   function offerEntry(tile) {
     const name = nameOf(tile.id);
-    const waiting = !tile.local && AV.rtc.watching.has(tile.id);
+    const waiting = tile.kind === "screen" && !tile.local && AV.rtc.watching.has(tile.id);
     return ["offer:" + tile.key, [name, AV.avatarVersion(tile.id), waiting].join("|"), () => {
       const action = (cls, icon, label, run) => E("button", { class: "btn btn-sm " + cls, onclick: run }, AV.icon(icon, "ic-sm"), label);
-      return E("div", { class: "share-offer" }, AV.avatar(tile.id, name, "avatar-sm"),
-        E("div", { class: "min-w-0 flex-1 basis-40 truncate font-semibold" }, tile.local ? "Você está transmitindo" : name + " está transmitindo"),
-        tile.local ? [action("", "eye", "Ver minha transmissão", () => AV.rtc.toggleSelfPreview()), action("btn-danger", "x", "Parar", () => AV.rtc.stopShare())]
+      const actions = tile.kind === "camera"
+        ? [action("", "eye", "Mostrar minha imagem", () => AV.rtc.toggleCameraSelfView()), action("btn-danger", "camera-off", "Desligar", () => AV.rtc.stopCamera())]
+        : tile.local ? [action("", "eye", "Ver minha transmissão", () => AV.rtc.toggleSelfPreview()), action("btn-danger", "x", "Parar", () => AV.rtc.stopShare())]
           : waiting ? [E("span", { class: "text-xs text-muted", role: "status" }, "Abrindo…"), action("", "x", "Cancelar", () => AV.rtc.watch(tile.id, false))]
-            : action("btn-primary", "eye", "Assistir", () => { focusedTile = tile.key; AV.rtc.watch(tile.id, true); }));
+            : action("btn-primary", "eye", "Assistir", () => { focusedTile = tile.key; AV.rtc.watch(tile.id, true); });
+      const text = tile.kind === "camera" ? "Sua câmera está ligada" : tile.local ? "Você está transmitindo" : name + " está transmitindo";
+      return E("div", { class: "share-offer" }, AV.avatar(tile.id, name, "avatar-sm"), E("div", { class: "min-w-0 flex-1 basis-40 truncate font-semibold" }, text), actions);
     }];
   }
 
   /* The controls of the room the pictures take: which conversation, grid, side, own window, minimise. */
-  function renderStageBar(tiles, mode) {
+  function renderStageBar(pictures, mode) {
     const elsewhere = roomOf(AV.chat) !== callView.room;
     if (mode === "panel") { callView.bar([]); return; }
-    const chosen = tiles.find((t) => t.key === focusedTile) || tiles[0];
-    const title = (elsewhere ? "Chamada em " + roomName(callView.room) + " · " : "") + (tiles.length > 1 && gridView ? tiles.length + " telas" : screenName(chosen));
-    const open = tiles.filter((t) => t.stream).length;
+    const chosen = pictures.find((t) => t.key === callView.focus);
+    const many = pictures.every((t) => t.kind === "camera") ? " câmeras" : pictures.every((t) => t.kind === "screen") ? " telas" : " vídeos";
+    const title = (elsewhere ? "Chamada em " + roomName(callView.room) + " · " : "") + (callView.grid ? pictures.length + many : tileName(chosen));
     const split = mode === "split";
     const side = AV.stage.isSide();
     const view = callView.videos.get(chosen.key);
@@ -1006,10 +1099,10 @@
     callView.bar([
       ["title", title, () => E("div", { class: "min-w-0 flex-1 basis-24 truncate text-sm font-semibold" }, title)],
       elsewhere && ["go", callView.room, () => E("button", { class: "btn btn-sm flex-none", title: "Abrir a conversa da chamada", onclick: () => selectChat(chatOfRoom(callView.room)) }, AV.icon("chat", "ic-sm"), "Abrir")],
-      split && open > 1 && tool("grid", "grid", "Ver as telas em grade", () => { gridView = !gridView; renderCall(); }, gridView),
-      split && AV.stage.sideFits() && tool("layout", side ? "split-stack" : "split-side", side ? "Transmissão acima da conversa" : "Transmissão ao lado da conversa", () => { AV.stage.toggleLayout(); renderCall(); }),
+      split && pictures.length > 1 && tool("grid", "grid", "Ver em grade", () => { gridChoice = !callView.grid; renderCall(); }, callView.grid),
+      split && AV.stage.sideFits() && tool("layout", side ? "split-stack" : "split-side", side ? "Vídeo acima da conversa" : "Vídeo ao lado da conversa", () => { AV.stage.toggleLayout(); renderCall(); }),
       document.pictureInPictureEnabled && !!view && !!view.video.srcObject && tool("pip", "pip", popped ? "Trazer de volta para o aplicativo" : "Abrir em janela separada", () => popOut(view.video)),
-      split ? tool("minimise", "minus", "Minimizar a transmissão", () => { stageMinimised = true; renderCall(); })
+      split ? tool("minimise", "minus", "Minimizar o vídeo", () => { stageMinimised = true; renderCall(); })
         // Without room to stack, the way to see it large is full screen.
         : AV.stage.cramped() ? !!view && !!view.video.srcObject && tool("full", "maximize", "Abrir em tela cheia", () => toggleFullscreen(chosen.key))
           : ["restore", "", () => E("button", { class: "btn btn-sm btn-primary flex-none", onclick: () => { stageMinimised = false; renderCall(); } }, AV.icon("maximize", "ic-sm"), "Mostrar")],
@@ -1022,21 +1115,29 @@
       else await video.requestPictureInPicture();
     } catch (e) {
       console.warn("picture in picture refused", e);
-      AV.toast("Não foi possível abrir a transmissão em janela separada neste computador.", "error");
+      AV.toast("Não foi possível abrir o vídeo em janela separada neste computador.", "error");
     }
   }
 
   /* A picture nobody can see is not painted. Pausing the element changes nothing that is heard (all sound goes through
-     Web Audio) and the stream keeps arriving, so it resumes at once. A window of its own keeps playing. */
+     Web Audio) and a screen keeps arriving, so it resumes at once; a camera nobody sees also stops being sent here. A
+     window of its own keeps playing. */
   function syncPlayback() {
     if (!callView) return;
     const hidden = AV.display.hidden();
     const light = AV.display.light();
     const small = callView.mode === "min";
-    callView.videos.forEach(({ video }, key) => {
-      if (!video.srcObject) return;
+    callView.videos.forEach((view, key) => {
+      const { video } = view;
+      const popped = document.pictureInPictureElement === video;
+      const full = activeFullscreenTile === key;
       // Minimised, only the thumbnail plays, and not even that on a light computer. Full screen always plays.
-      const seen = document.pictureInPictureElement === video || (!hidden && (activeFullscreenTile === key || !(small && (light || key !== focusedTile))));
+      let seen = popped || (!hidden && (full || !(small && (light || key !== callView.focus))));
+      if (view.kind === "camera") {
+        seen = seen && (popped || full || view.onScreen);
+        if (!view.local) AV.rtc.seeCamera(view.id, seen);
+      }
+      if (!video.srcObject) return;
       if (!seen) { if (!video.paused) video.pause(); } else if (video.paused) video.play().catch(() => {});
     });
   }
@@ -1049,9 +1150,12 @@
       activeFullscreenTile = null;
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     }
+    cameraSight.disconnect();
+    gridSize.disconnect();
+    callView.videos.forEach(({ video }) => { video.srcObject = null; });
     callView = null;
     stageMinimised = false;
-    gridView = false;
+    gridChoice = null;
   }
 
   /* The call you are in, with its pictures. It stays while you read another conversation, so no video is built again. */
@@ -1063,22 +1167,32 @@
       AV.fill(panel, callView.root);
     }
     panel.classList.remove("hidden");
-    const open = tiles.some((t) => t.stream);
-    if (!open) { stageMinimised = false; gridView = false; }
+    // Another person's camera opens the stage while it is still arriving; your own only while its picture is shown.
+    const live = tiles.filter((t) => t.stream || (t.kind === "camera" && !t.local));
+    const open = live.length > 0;
+    const screens = tiles.some((t) => t.kind === "screen" && t.stream);
+    // With only cameras open, screens nobody opened wait in a line instead of taking the place of a picture.
+    const pictures = !open ? [] : screens ? tiles : live;
+    const offers = tiles.filter((t) => !pictures.includes(t));
+    if (!open) { stageMinimised = false; gridChoice = null; }
     const mode = !open ? "panel" : stageMinimised || AV.stage.cramped() ? "min" : "split";
     callView.mode = mode;
+    // The person's choice is kept while it exists, even before its picture arrives.
+    if (!tiles.some((t) => t.key === focusedTile)) focusedTile = pickFocus(tiles);
+    callView.focus = pictures.some((t) => t.key === focusedTile) ? focusedTile : pickFocus(pictures);
+    callView.grid = pictures.length > 1 && (gridChoice === null ? !screens : gridChoice);
     renderCallStatus();
-    syncVideos(tiles);
+    syncVideos(pictures);
     syncPeople([...new Set([me().id, ...(AV.state.calls[callView.room] || [])])]);
-    callView.offerList(open ? [] : tiles.map(offerEntry));
-    callView.offers.classList.toggle("hidden", open || !tiles.length);
+    callView.offerList(offers.map(offerEntry));
+    callView.offers.classList.toggle("hidden", !offers.length);
     callView.stage.classList.toggle("hidden", !open);
     callView.root.classList.toggle("minimized", mode === "min");
     callView.root.classList.toggle("compact", tiles.length > 0);
     // With pictures on a phone or a short window, their height matters more than the row of people (still in Participants).
     ["max-md:!hidden", "[@media(max-height:520px)]:!hidden"].forEach((cls) => callView.people.classList.toggle(cls, mode === "split"));
     AV.stage.update(mode);
-    renderStageBar(tiles, mode);
+    renderStageBar(pictures, mode);
     syncPlayback();
   }
 
@@ -1113,7 +1227,12 @@
   }
 
   // The ringtone follows the call at once, hidden or not; drawing waits for the next frame.
-  AV.rtc.onchange = () => { syncRingtone(); redraw("header", "call", "bottom", "nav", "members"); };
+  AV.rtc.onchange = () => {
+    // A call that ended takes the camera preview with it.
+    if (!AV.rtc.room) AV.camera.closeDialog();
+    syncRingtone();
+    redraw("header", "call", "bottom", "nav", "members");
+  };
   AV.rtc.onstats = () => {
     if (AV.display.hidden()) return;
     redraw("call");

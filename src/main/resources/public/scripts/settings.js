@@ -29,6 +29,7 @@
   let current = "app";
   let drawing = 0;
   let stopMicTest = null;
+  let stopCameraTest = null;
   let stopCapture = null;
 
   const value = (key) => AV.state.settings[key];
@@ -60,54 +61,6 @@
     const node = E("select", { class: "input w-56", "aria-label": title, onchange: (e) => save(key, e.target.value).then(after) },
       options.map(([v, label]) => E("option", { value: v, selected: v === value(key) }, label)));
     return row(title, desc, node);
-  }
-
-  /* Every sound the app can make, named by what it means, so each one can be heard without staging a call. */
-  const SOUND_TESTS = [
-    ["Chamadas", [
-      ["ring:incoming", "Alguém está chamando você"],
-      ["ring:outgoing", "Aguardando ser atendido"],
-      ["ring:waiting", "Outra chamada durante a conversa"],
-      ["sound:join", "Você entrou na chamada"],
-      ["sound:leave", "Chamada encerrada"],
-      ["sound:busy", "Chamada recusada"],
-      ["sound:missed", "Chamada perdida"],
-      ["sound:peerJoin", "Alguém entrou na chamada"],
-      ["sound:peerLeave", "Alguém saiu da chamada"],
-    ]],
-    ["Microfone e fone", [
-      ["sound:mute", "Microfone desligado"],
-      ["sound:unmute", "Microfone ligado"],
-      ["sound:deafen", "Fone desligado (ensurdecido)"],
-      ["sound:undeafen", "Fone ligado"],
-      ["sound:peerMuted", "Você silenciou alguém"],
-      ["sound:peerUnmuted", "Você voltou a ouvir alguém"],
-    ]],
-    ["Transmissão de tela", [
-      ["sound:streamStart", "Transmissão iniciada"],
-      ["sound:streamStop", "Transmissão encerrada"],
-      ["sound:viewerJoin", "Alguém começou a assistir você"],
-      ["sound:viewerLeave", "Alguém parou de assistir você"],
-    ]],
-    ["Avisos", [
-      ["sound:message", "Mensagem recebida"],
-      ["sound:mention", "Menção ou mensagem direta"],
-      ["sound:connected", "Conectado à rede AngatuVoice"],
-      ["sound:error", "Erro"],
-    ]],
-  ];
-
-  function soundTest() {
-    const picker = E("select", { class: "input w-56", "aria-label": "Som a testar" },
-      SOUND_TESTS.map(([group, options]) => E("optgroup", { label: group }, options.map(([v, label]) => E("option", { value: v }, label)))));
-    const play = () => {
-      const [kind, name] = picker.value.split(":");
-      AV.ringtone.stop();
-      if (kind === "ring") AV.ringtone.preview(name);
-      else AV.sound.preview(name);
-    };
-    return row("Testar os sons", "Toca o som escolhido com o volume acima, mesmo com os sons desligados.",
-      E("div", { class: "flex items-center gap-2" }, picker, E("button", { class: "btn", onclick: play }, "Tocar")));
   }
 
   function range(key, title, desc, min, max, unit, step, preview) {
@@ -176,10 +129,6 @@
       E("p", { class: "py-3 text-sm text-muted" }, "As teclas de apertar para falar ficam na aba Atalhos."),
       toggle("audio.echo", "Cancelamento de eco", "Evita que sua voz volte pelas caixas de som."),
       toggle("audio.noise", "Supressão de ruído", "Reduz ruídos constantes, como ventilador e teclado."),
-      toggle("sounds.enabled", "Sons do aplicativo", "Avisos curtos de microfone, fone, chamadas, transmissões, mensagens e erros. Ensurdecido, você não ouve os avisos sobre outras pessoas nem as mensagens."),
-      toggle("sounds.ring", "Toque de chamada", "A música quando alguém chama você, o tom de chamada enquanto você espera ser atendido e dois bipes discretos quando outra chamada chega durante uma conversa."),
-      range("sounds.volume", "Volume dos sons", "Vale para todos os avisos e para o toque de chamada.", 0, 100, "%"),
-      soundTest(),
       micTest());
   }
 
@@ -303,9 +252,47 @@
         [["", "Automático"], ["always", "Sempre animados"], ["hover", "Só com o mouse em cima"], ["never", "Sempre parados"]], render));
   }
 
+  /* Listing never opens the camera; only the test does, and leaving the tab releases it. */
+  function cameraSection() {
+    const preview = AV.camera.preview();
+    const picker = E("select", { class: "input w-56", "aria-label": "Câmera" });
+    const button = E("button", { class: "btn" });
+    let testing = false;
+    const draw = () => {
+      AV.fill(button, AV.icon(testing ? "camera-off" : "camera", "ic-sm"), testing ? "Parar teste" : "Testar câmera");
+      preview.node.hidden = !testing;
+    };
+    const run = async () => {
+      await preview.show(value("video.camera"));
+      // The names of the cameras only show once one was opened.
+      await AV.camera.fillSelect(picker, () => value("video.camera"));
+    };
+    button.addEventListener("click", () => {
+      testing = !testing;
+      draw();
+      if (testing) run(); else preview.stop();
+    });
+    picker.addEventListener("change", () => save("video.camera", picker.value).then(() => { if (testing) run(); }));
+    stopCameraTest = () => { testing = false; preview.stop(); };
+    AV.camera.fillSelect(picker, () => value("video.camera"));
+    draw();
+    const automatic = AV.display.light() ? "leve" : "média";
+    return [
+      row("Dispositivo", "Usado quando você liga a câmera em uma chamada. Ela nunca liga sozinha.", picker),
+      select("video.cameraQuality", "Qualidade da câmera", "Reduz sozinha com computador ou rede lentos e em chamadas com muita gente.",
+        [["auto", "Automática (aqui: " + automatic + ")"], ["low", "Leve: 320×240 a 15 FPS"], ["medium", "Média: 640×360 a 24 FPS"], ["high", "Alta: 1280×720 a 30 FPS"]]),
+      toggle("video.receiveCameras", "Receber vídeo das câmeras", "Desligado, você não vê as câmeras das outras pessoas, o que poupa o computador e a internet. A sua continua funcionando."),
+      E("div", { class: "row flex-col !flex-nowrap !items-stretch gap-3" }, E("div", { class: "flex flex-wrap items-center justify-between gap-3" },
+        E("div", { class: "row-text min-w-0" }, E("div", { class: "font-semibold" }, "Teste da câmera"), E("small", {}, "Só você vê, espelhada.")), button), preview.node),
+    ];
+  }
+
   function videoTab(body) {
     const monitors = (AV.state.monitors || []).map((m, i) => [String(i), "Monitor " + (i + 1) + (m.primary ? " (principal)" : "")]);
     body.append(
+      E("h3", { class: "mt-2 mb-1 font-bold" }, "Câmera"),
+      ...cameraSection(),
+      E("h3", { class: "mt-8 mb-1 font-bold" }, "Compartilhamento de tela"),
       select("video.monitor", "Monitor", "Qual tela você compartilha.", monitors.length ? monitors : [["0", "Monitor 1"]]),
       select("video.resolution", "Resolução", "A resolução máxima da transmissão. A proporção da tela é sempre preservada.", [["720", "720p"], ["1080", "1080p Full HD"], ["1440", "1440p Quad HD"], ["native", "Original da tela"]]),
       select("video.fps", "Quadros por segundo", "60 FPS exige um computador e uma conexão que aguentem.", [["30", "30 FPS"], ["60", "60 FPS"]]),
@@ -313,6 +300,139 @@
       toggle("video.auto", "Qualidade automática", "Reduz a resolução só para quem está com a rede ruim e volta quando melhora."),
       select("video.bitrate", "Taxa de bits máxima", "Automática respeita a resolução escolhida.", [["0", "Automática"], ["3000", "3 Mbps"], ["5000", "5 Mbps"], ["8000", "8 Mbps"], ["12000", "12 Mbps"], ["20000", "20 Mbps"], ["30000", "30 Mbps"]]),
       toggle("video.systemAudio", "Compartilhar áudio do sistema", "Envia o som do computador junto com a tela. O microfone continua separado e obedece ao botão de silenciar."));
+  }
+
+  /* ---- sounds: what each event plays ---- */
+
+  const SOUND_ACCEPT = "audio/wav,audio/mpeg,audio/ogg,audio/flac,audio/mp4,.wav,.mp3,.ogg,.flac,.m4a";
+  const SOUND_NAME_MAX = 80;
+  // The same slack the app gives: encoders pad the end of a file.
+  const DURATION_SLACK_S = 0.5;
+  const seconds = (s) => s.toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + " s";
+
+  function savePreference(id, preference) {
+    const all = AV.sounds.preferences();
+    if (preference.src === "default" && preference.volume === 100) delete all[id];
+    else all[id] = preference;
+    return save("sounds.events", JSON.stringify(all));
+  }
+
+  /* The page checks the length before sending, since the app can only read it from some headers. Only the call
+     ringtone takes a long file; a short one is kept as an ordinary sound, usable anywhere. */
+  async function uploadSound(file, allowRing, limits) {
+    const largest = limits[allowRing ? "ring" : "alert"];
+    const tooBig = (limit) => "O arquivo passa de " + AV.bytes(limit.bytes) + ". Escolha um menor.";
+    if (file.size > largest.bytes) throw new Error(tooBig(largest));
+    let length;
+    try {
+      length = (await new OfflineAudioContext(1, 1, 44100).decodeAudioData(await file.arrayBuffer())).duration;
+    } catch (e) {
+      throw new Error("Não foi possível tocar este áudio neste computador. Use um arquivo WAV, MP3, OGG ou FLAC.");
+    }
+    const long = file.size > limits.alert.bytes || length > limits.alert.seconds + DURATION_SLACK_S;
+    const kind = allowRing && long ? "ring" : "alert";
+    if (file.size > limits[kind].bytes) throw new Error(tooBig(limits[kind]));
+    if (length > limits[kind].seconds + DURATION_SLACK_S) throw new Error("O áudio tem " + seconds(length) + " e o limite é de " + limits[kind].seconds + " s.");
+    const name = file.name.replace(/\.[^.]*$/, "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim()
+      .slice(0, SOUND_NAME_MAX).replace(/[\ud800-\udbff]$/, "") || "Meu som";
+    let response;
+    try {
+      response = await fetch("/api/sounds/" + crypto.randomUUID(), { method: "PUT", body: file,
+        headers: { "Content-Type": "application/octet-stream", "X-Sound-Name": AV.headerText(name), "X-Sound-Kind": kind } });
+    } catch (e) {
+      throw new Error("Sem conexão com o aplicativo.");
+    }
+    // Refusals come back as plain text or as JSON, depending on who refused.
+    const text = await response.text();
+    let answer = null;
+    try { answer = JSON.parse(text); } catch (e) { /* plain text */ }
+    if (!response.ok) throw new Error((answer && (answer.title || answer.message)) || (text.length < 200 && text) || "Não foi possível guardar este arquivo.");
+    return answer;
+  }
+
+  function soundRow(id, label, library) {
+    const ring = id === "incoming";
+    const preference = AV.sounds.preference(id);
+    const own = (library ? library.sounds : []).filter((sound) => ring || sound.kind === "alert");
+    const option = ([text, v]) => E("option", { value: v }, text);
+    const group = (title, list) => list.length > 0 && E("optgroup", { label: title }, list.map(option));
+    const select = E("select", { class: "input min-w-0 flex-1 basis-48", "aria-label": "Som: " + label,
+      onchange: (e) => savePreference(id, { src: e.target.value, volume: AV.sounds.preference(id).volume }).then(render) },
+    option(["Padrão da Angatu", "default"]), AV.sounds.alternatives(id).map(option), group("Outros sons da Angatu", AV.sounds.others(id)),
+    group("Seus arquivos", own.map((sound) => [sound.name, "custom:" + sound.id])), option(["Desligado", "off"]));
+    select.value = [...select.options].some((o) => o.value === preference.src) ? preference.src : "default";
+    const off = select.value === "off";
+    const shown = E("span", { class: "mono w-11 text-right" }, preference.volume + "%");
+    const volume = E("input", { type: "range", min: 0, max: 100, step: 5, class: "min-w-0 flex-1 sm:w-28 sm:flex-none", "aria-label": "Volume: " + label, disabled: off,
+      oninput: (e) => { shown.textContent = e.target.value + "%"; },
+      onchange: (e) => savePreference(id, { src: AV.sounds.preference(id).src, volume: Number(e.target.value) }).then(render) });
+    volume.value = preference.volume;
+    const iconButton = (icon, text, run, disabled) => E("button", { class: "btn btn-ghost btn-icon", title: text, "aria-label": text + ": " + label, disabled: disabled || false, onclick: run }, AV.icon(icon, "ic-sm"));
+    const file = E("input", { type: "file", accept: SOUND_ACCEPT, hidden: true, "aria-label": "Arquivo para: " + label });
+    file.addEventListener("change", async () => {
+      const chosen = file.files[0];
+      file.value = "";
+      if (!chosen) return;
+      try {
+        const saved = await uploadSound(chosen, ring, library.limits);
+        await savePreference(id, { src: "custom:" + saved.id, volume: AV.sounds.preference(id).volume });
+        AV.toast("Som guardado e escolhido para este aviso.", "ok");
+        render();
+      } catch (e) { AV.fail(e); }
+    });
+    const changed = preference.src !== "default" || preference.volume !== 100;
+    // A column that may not wrap: wrapping columns measure the controls narrow and leave a hole under the name.
+    return E("div", { class: "row flex-col !flex-nowrap !items-stretch gap-1", dataset: { sound: id } },
+      E("div", { class: "font-semibold" }, label),
+      E("div", { class: "flex flex-wrap items-center gap-2" }, select, E("div", { class: "flex min-w-0 flex-1 basis-32 items-center gap-2 sm:flex-none sm:basis-auto" }, volume, shown),
+        E("div", { class: "ml-auto flex items-center gap-1" },
+          iconButton("play", "Ouvir", () => AV.sounds.preview(id, AV.sounds.preference(id)), off),
+          library && iconButton("paperclip", "Enviar um arquivo seu", () => file.click()),
+          iconButton("refresh", "Restaurar o padrão", () => savePreference(id, { src: "default", volume: 100 }).then(render), !changed)),
+        file));
+  }
+
+  function ownSounds(library) {
+    const chosen = AV.sounds.preferences();
+    const list = library.sounds.map((sound) => {
+      const src = "custom:" + sound.id;
+      const used = Object.keys(chosen).filter((id) => chosen[id] && chosen[id].src === src).map((id) => AV.sounds.label(id)).filter(Boolean);
+      const facts = [sound.durationMs ? seconds(sound.durationMs / 1000) : "", AV.bytes(sound.size), used.length ? "em: " + used.join(", ") : "sem uso"].filter(Boolean).join(" · ");
+      return E("div", { class: "row !flex-nowrap" },
+        E("div", { class: "min-w-0 flex-1" }, E("div", { class: "truncate font-semibold" }, sound.name), E("small", { class: "block text-muted" }, facts)),
+        E("div", { class: "flex flex-none gap-1" },
+          E("button", { class: "btn btn-ghost btn-icon", title: "Ouvir", "aria-label": "Ouvir " + sound.name,
+            onclick: () => AV.sounds.preview(sound.kind === "ring" ? "incoming" : "message", { src, volume: 100 }) }, AV.icon("play", "ic-sm")),
+          E("button", { class: "btn btn-ghost btn-icon text-danger", title: "Apagar", "aria-label": "Apagar " + sound.name, onclick: async () => {
+            if (!(await AV.confirm("Apagar " + sound.name + "?", used.length ? "Os avisos que usam este arquivo voltam ao som padrão." : "O arquivo sai deste computador.", "Apagar", true))) return;
+            try {
+              AV.sounds.stopPreview();
+              const answer = await AV.api("DELETE", "/api/sounds/" + sound.id);
+              AV.state.settings["sounds.events"] = answer.events;
+              render();
+            } catch (e) { AV.fail(e); }
+          } }, AV.icon("trash", "ic-sm"))));
+    });
+    const limits = library.limits;
+    return [E("h3", { class: "mt-8 mb-1 font-bold" }, "Seus arquivos (" + library.sounds.length + " de " + limits.files + ")"),
+      E("p", { class: "mb-2 text-sm text-muted" }, "WAV, MP3, OGG, FLAC ou M4A de até " + AV.bytes(limits.alert.bytes) + " e " + limits.alert.seconds
+        + " s; o toque de chamada aceita até " + AV.bytes(limits.ring.bytes) + " e " + limits.ring.seconds + " s. Ficam só neste computador."),
+      list.length ? E("div", { class: "card px-4" }, list) : E("p", { class: "text-muted" }, "Nenhum arquivo enviado ainda.")];
+  }
+
+  async function soundsTab(body) {
+    const library = await AV.api("GET", "/api/sounds").catch((e) => { console.warn("own sounds unavailable", e); return null; });
+    // E() skips what is false; append() would write it on the page.
+    body.append(...[
+      toggle("sounds.enabled", "Sons do aplicativo", "Avisos de microfone, fone, chamadas, transmissões, mensagens e erros. Ensurdecido, você não ouve os avisos sobre outras pessoas nem as mensagens."),
+      toggle("sounds.ring", "Toque de chamada", "A música quando alguém chama você, o tom de chamada enquanto você espera e os bipes de uma segunda chamada."),
+      range("sounds.volume", "Volume geral dos sons", "Cada aviso ainda tem o próprio volume logo abaixo.", 0, 100, "%"),
+      E("div", { class: "row" }, E("div", { class: "row-text" }, E("div", { class: "font-semibold" }, "Restaurar todos os sons"), E("small", {}, "Volta cada aviso ao som da Angatu, no volume cheio. Seus arquivos continuam guardados.")),
+        E("button", { class: "btn", disabled: !Object.keys(AV.sounds.preferences()).length, onclick: () => save("sounds.events", "{}").then(render) }, "Restaurar")),
+      !library && E("p", { class: "mt-3 text-sm text-danger", role: "status" }, "Não foi possível ler os seus arquivos de som agora."),
+      ...AV.sounds.groups.flatMap(([group, events]) => [E("h3", { class: "mt-8 mb-1 font-bold" }, group),
+        E("div", { class: "card px-4" }, events.map(([id, label]) => soundRow(id, label, library)))]),
+      ...(library ? ownSounds(library) : [])].filter(Boolean));
   }
 
   function photoRow() {
@@ -379,50 +499,6 @@
         } }, "Restaurar")));
   }
 
-  async function soundboardTab(body) {
-    const sb = AV.soundboard;
-    await sb.reloadCustom();
-    const names = sb.names();
-    const replace = (slot) => {
-      const input = E("input", { type: "file", accept: "audio/*", hidden: true });
-      input.addEventListener("change", async () => {
-        const file = input.files[0];
-        if (!file) return;
-        if (file.size > 2 * 1024 * 1024) { AV.toast("Escolha um áudio de até 2 MB.", "error"); return; }
-        try {
-          const res = await fetch("/api/soundboard/" + slot, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file });
-          if (!res.ok) {
-            let message = "Não foi possível usar esse arquivo.";
-            try { const j = await res.json(); message = j.title || j.message || message; } catch (ignored) { /* not JSON */ }
-            throw new Error(message);
-          }
-          AV.toast("Som trocado.", "ok");
-          render();
-        } catch (e) { AV.fail(e); }
-      });
-      document.body.append(input);
-      input.click();
-      setTimeout(() => input.remove(), 60000);
-    };
-    const original = async (slot) => {
-      try { await AV.api("DELETE", "/api/soundboard/" + slot); AV.toast("O som original voltou.", "ok"); render(); } catch (e) { AV.fail(e); }
-    };
-    body.append(
-      toggle("soundboard.enabled", "Painel de sons no Shift direito", "Durante uma chamada, segure o Shift direito, escolha com o mouse ou com as teclas 1 a 8 e solte. Todos na chamada ouvem, mesmo com o seu microfone silenciado."),
-      E("p", { class: "mt-4 mb-2 text-sm text-muted" }, "Os sons originais são gravações em domínio público ou com licença aberta (os créditos estão em Sobre). Troque qualquer um por um áudio seu (MP3, OGG, WAV, WebM ou M4A, até 2 MB; toca no máximo 8 segundos)."),
-      E("div", { class: "card px-4" }, names.map((name, slot) => {
-        const label = E("input", { class: "input w-40", maxlength: 24, value: name, "aria-label": "Nome do som " + (slot + 1),
-          onchange: (e) => { const v = e.target.value.trim(); if (v) save("soundboard." + slot, v); else e.target.value = name; } });
-        return E("div", { class: "row" },
-          E("div", { class: "flex min-w-0 items-center gap-3" }, E("span", { class: "chip mono" }, String(slot + 1)), label,
-            E("span", { class: "chip" }, sb.isCustom(slot) ? "arquivo seu" : "original")),
-          E("div", { class: "flex flex-wrap justify-end gap-2" },
-            E("button", { class: "btn btn-sm", onclick: () => sb.preview(slot) }, AV.icon("play", "ic-sm"), "Ouvir"),
-            E("button", { class: "btn btn-sm", onclick: () => replace(slot) }, "Trocar"),
-            sb.isCustom(slot) && E("button", { class: "btn btn-ghost btn-sm", onclick: () => original(slot) }, "Original")));
-      })));
-  }
-
   function networkTab(body) {
     const n = AV.state.net;
     body.append(E("div", { class: "mb-3" },
@@ -483,16 +559,6 @@
       E("div", { class: "text-xl font-bold" }, "Angatu Voice"), E("div", { class: "text-muted" }, "Versão " + AV.state.version),
       E("p", { class: "max-w-sm text-muted" }, "Conversa por voz, texto e tela."),
       AV.brandMark("mt-2 flex items-center gap-2"),
-      E("div", { class: "mt-4 max-w-md text-left text-xs text-muted" },
-        E("div", { class: "mb-1 font-semibold" }, "Créditos dos sons do painel"),
-        E("ul", { class: "list-disc pl-5" },
-          E("li", {}, "Pato: \"Domestic duck sound 01\", de Ganesh Mohan T, CC BY-SA 4.0 (cortado e convertido)."),
-          E("li", {}, "Fracasso: \"Sad Trombone\", de Sad Tromboner, CC BY 4.0 (cortado)."),
-          E("li", {}, "Ba-dum-tss: \"Bah-dum\", de Kevin MacLeod, CC BY 3.0 (cortado)."),
-          E("li", {}, "Aplausos: \"applause-2\", de Sandermotions, CC0."),
-          E("li", {}, "Berinjela: gravação de MedK1 no Lingua Libre, CC0."),
-          E("li", {}, "Game over, Perdedor e Vitória: \"Voiceover Pack: Fighter\", de Kenney.nl, CC0.")),
-        E("div", { class: "mt-1" }, "Todos vêm do Wikimedia Commons e do Kenney.nl.")),
       E("button", { class: "btn btn-danger mt-4", onclick: async () => { if (await AV.confirm("Sair do Angatu Voice?", "Você deixará de receber mensagens e chamadas até abrir o aplicativo de novo.", "Sair", true)) AV.api("POST", "/api/app/quit").catch(() => {}); } }, AV.icon("power", "ic-sm"), "Sair do aplicativo")));
   }
 
@@ -549,12 +615,15 @@
       } }]);
   }
 
-  const TABS = [["app", "Aplicativo", appTab], ["appearance", "Aparência", appearanceTab], ["audio", "Áudio", audioTab], ["hotkeys", "Atalhos", hotkeysTab], ["soundboard", "Painel de sons", soundboardTab], ["video", "Vídeo", videoTab],
+  const TABS = [["app", "Aplicativo", appTab], ["appearance", "Aparência", appearanceTab], ["audio", "Áudio", audioTab], ["sounds", "Sons", soundsTab], ["hotkeys", "Atalhos", hotkeysTab], ["video", "Vídeo", videoTab],
     ["network", "Rede", networkTab], ["admin", "Administração", adminTab], ["update", "Atualizações", updateTab], ["about", "Sobre", aboutTab]];
 
   function letGo() {
     if (stopMicTest) stopMicTest();
+    if (stopCameraTest) stopCameraTest();
+    stopCameraTest = null;
     if (stopCapture) stopCapture();
+    AV.sounds.stopPreview();
   }
 
   /* Some tabs wait for the app or for the devices: only the latest request reaches the screen. */
