@@ -22,13 +22,18 @@ RUN --mount=type=cache,id=angatu-maven,target=/root/.m2 \
 # -------------------------------------------------------------- runtime ------
 FROM eclipse-temurin:25-jre
 
-# The template, tuned for the least memory: one collector thread, no optimizing compiler, small stacks, a capped direct buffer pool.
+# The template, tuned to fit a 186 MB container: one collector thread, no optimizing compiler, small stacks, capped direct buffers
+# and code cache, five database connections with 1 MiB of cache each, and two native memory arenas. On a container this small the
+# JVM sizes the heap by MinRAMPercentage, so both percentages are set. Measured under load: see docs/CHAT.md.
 ENV TZ=America/Sao_Paulo \
     LANG=C.UTF-8 \
     ANGATU_ENV=production \
     ANGATU_DB_PATH=/data/database.db \
+    ANGATU_DB_POOL_SIZE=4 \
+    ANGATU_DB_CACHE_KIB=1024 \
+    MALLOC_ARENA_MAX=2 \
     PORT=8080 \
-    JAVA_OPTS="-XX:MaxRAMPercentage=60 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss256k -XX:MaxDirectMemorySize=32m -XX:+ExitOnOutOfMemoryError -XX:+UseCompactObjectHeaders -Djava.awt.headless=true"
+    JAVA_OPTS="-XX:MinRAMPercentage=30 -XX:MaxRAMPercentage=30 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss256k -XX:MaxDirectMemorySize=16m -XX:ReservedCodeCacheSize=32m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -XX:+ExitOnOutOfMemoryError -XX:+UseCompactObjectHeaders -Djava.awt.headless=true"
 
 RUN useradd --system --uid 10001 --create-home app \
  && mkdir -p /data \

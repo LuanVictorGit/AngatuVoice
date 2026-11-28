@@ -60,8 +60,11 @@ Todo pedido do cliente leva `r` (texto curto). A resposta é `{t:"res", r, ok:tr
 | `admin.stats` | — | `messageBytes`, `messageCount`, `attachmentBytes`, `attachmentLimit` | — |
 | `admin.wipe` | `confirm` (exatamente `"APAGAR TUDO"`) | `removed`, `attachments` | `chat.wiped` a todas as sessões |
 
-`chat` do lado do cliente: `publico`, `g_…` ou `dm:<id da outra pessoa>`. O servidor guarda conversa
-privada como `dm:<menor>+<maior>` e devolve sempre essa forma canônica; o app traduz.
+`chat` do lado do cliente: `publico`, `g_…`, `c_…` (canal de um servidor) ou
+`dm:<id da outra pessoa>`. O servidor guarda conversa privada como `dm:<menor>+<maior>` e devolve
+sempre essa forma canônica; o app traduz. Os pedidos novos estão em [[#Servidores, canais e cargos]],
+[[#Perfil, presença e mídia]], [[#Busca, encaminhar e prévia da lista]] e
+[[#Denúncias, auditoria, painel e configurações]].
 
 ### Mensagem
 
@@ -80,10 +83,234 @@ privada como `dm:<menor>+<maior>` e devolve sempre essa forma canônica; o app t
   300 caracteres e `attachments` (quantos anexos ela tinha). Se ela foi apagada, vem só
   `{id, missing:true}`.
 - Menção: `<@id>` no texto; o servidor extrai `mentions` (até 20) ao enviar e ao editar.
-- Só o autor edita. O autor apaga a própria; administrador com o modo ativo apaga qualquer uma.
+- Só o autor edita. O autor apaga a própria; administrador com o modo ativo apaga qualquer uma. Em
+  canal, quem tem `MANAGE_MESSAGES` também apaga a dos outros (menos as do dono do servidor).
 - Texto até 4.000 caracteres; vazio só com anexo. Até 20 emojis diferentes por mensagem.
 - Silenciado não envia, não edita, não reage e não envia anexo.
-- Limite de envio: 10 mensagens a cada 10 s por sessão.
+- Limite de envio: 10 mensagens a cada 10 s por sessão (ajustável em `sendsPerTenSeconds`).
+- `forwarded: true` aparece só nas mensagens encaminhadas.
+
+### Recibos em conversas cheias
+
+Com mais de 32 conexões na conversa (público ou canal grande), `chat.receipts` muda de ritmo, sem
+mudar de formato: o "entregue" de uma mensagem vai só para as sessões do autor, e os "lidos" são
+juntados por até 1 s num evento só. Em conversas menores tudo continua imediato e para todos. O
+`chat.history` sempre traz os recibos completos.
+
+## Servidores, canais e cargos
+
+Um servidor ("space") é criado por qualquer pessoa (ou só por administradores, conforme
+`spaceCreation`). Ids: servidor `s_<16 hex>`, canal `c_<16 hex>`, cargo `r_<8 hex>`. **O id do canal
+é o id da conversa**: vale em todos os pedidos `chat.*`, recibos, anexos, `chat.unread`, `admin.clear`
+e como `room` de chamada (canal de voz). Canal de voz também tem chat de texto.
+
+Quem participa de um servidor participa de todos os canais dele. O servidor não aceita canal pela
+prova de grupo (`groups`) nem pelo quadro antigo `msg`.
+
+### Permissões (bits)
+
+| Bit | Nome | Permite |
+|---|---|---|
+| 1 | `MANAGE_SPACE` | nome, descrição, imagens, permissões padrão, novo convite, registro |
+| 2 | `MANAGE_CHANNELS` | criar, editar, apagar e reordenar canais |
+| 4 | `MANAGE_ROLES` | cargos e quem os tem |
+| 8 | `KICK` | expulsar |
+| 16 | `BAN` | banir, desbanir, ver banidos |
+| 32 | `MUTE` | silenciar no servidor |
+| 64 | `MANAGE_MESSAGES` | apagar mensagem alheia, fixar, escrever em canal só de leitura |
+| 128 | `SEND` | enviar mensagens |
+| 256 | `CONNECT_VOICE` | entrar em chamada de canal de voz |
+| 512 | `INVITE` | ver o convite |
+
+Permissão de um membro = `defaultPermissions` + as dos cargos dele; o dono tem todas (1023). Padrão de
+um servidor novo: `SEND | CONNECT_VOICE | INVITE` (896).
+
+**Hierarquia.** `position` maior = cargo mais alto. A altura de alguém é a do maior cargo (0 sem
+cargo; o dono está acima de todos). Só se age sobre membro **estritamente** abaixo e sobre cargo
+**estritamente** abaixo da própria altura; ninguém dá nem tira permissão que não tem; ninguém age
+sobre o dono. Quem não tem cargo não cria cargo.
+
+**Limites:** 20 servidores por dono, 50 por pessoa, 50 canais, 20 cargos, 500 membros e 1.000 banidos
+por servidor.
+
+### Pedidos
+
+| Pedido | Campos | Resposta | Exige |
+|---|---|---|---|
+| `space.list` | — | `spaces: [view]` | — |
+| `space.create` | `name` (1–40), `description?` (≤300) | `space` | — |
+| `space.update` | `space`, `name?`, `description?`, `defaultPermissions?` | `space` | `MANAGE_SPACE` |
+| `space.media` | `space`, `kind` (`icon`/`banner`), `media` (id ou `""`) | `space` | `MANAGE_SPACE` |
+| `space.delete` | `space`, `confirm` (nome exato) | — | dono ou administrador ativo |
+| `space.invite` | `space` | `invite` | `INVITE` |
+| `space.invite.reset` | `space` | `invite` | `MANAGE_SPACE` |
+| `space.preview` | `invite` | `preview {id,name,description,icon,banner,memberCount,member}` | — |
+| `space.join` | `invite` | `space` (repetir não faz mal) | não estar banido |
+| `space.leave` | `space` | — | não ser o dono |
+| `space.transfer` | `space`, `person` | — | dono |
+| `space.members` | `space` | `members: [{id,name,nick,roles,joinedAt,mutedUntil,online}]` | membro |
+| `space.kick` | `space`, `person`, `reason?` | — | `KICK` |
+| `space.ban` | `space`, `person`, `reason?` (membro ou não) | — | `BAN` |
+| `space.unban` | `space`, `person` | — | `BAN` |
+| `space.mute` | `space`, `person`, `minutes` (0 tira; até 43.200) | — | `MUTE` |
+| `space.bans` | `space` | `bans: [{id,name,reason,by,byName,at}]` | `BAN` |
+| `space.audit` | `space`, `before?` (`at` da última recebida) | `entries` (100, da mais nova) | `MANAGE_SPACE` |
+| `member.nick` | `space`, `person?` (padrão: a própria), `nick` (≤32; `""` limpa) | `space` | de outro: `MANAGE_ROLES` ou `KICK` |
+| `member.roles` | `space`, `person`, `roles: [ids]` (a lista completa) | `space` | `MANAGE_ROLES` |
+| `channel.create` | `space`, `name` (1–32), `type` (`text`/`voice`), `category?` (≤32), `topic?` (≤200), `readOnly?` | `space` | `MANAGE_CHANNELS` |
+| `channel.update` | `space`, `channel`, `name?`, `category?`, `topic?`, `readOnly?` | `space` | `MANAGE_CHANNELS` |
+| `channel.delete` | `space`, `channel` (nunca o último de texto) | `space` | `MANAGE_CHANNELS` |
+| `channel.reorder` | `space`, `channels: [todos os ids, na nova ordem]` | `space` | `MANAGE_CHANNELS` |
+| `role.create` | `space`, `name` (1–32), `color` (`#rrggbb`), `permissions` | `space` (o novo nasce embaixo) | `MANAGE_ROLES` |
+| `role.update` | `space`, `role`, `name?`, `color?`, `permissions?` | `space` | `MANAGE_ROLES` |
+| `role.delete` | `space`, `role` | `space` | `MANAGE_ROLES` |
+| `role.reorder` | `space`, `roles: [todos os ids, **do mais alto ao mais baixo**]` | `space` | `MANAGE_ROLES` |
+
+Apagar um servidor ou canal apaga as mensagens, os anexos e os recibos dele.
+
+### View do servidor
+
+```json
+{"id":"s_…","name":"…","description":"","owner":"<20 hex>","icon":"","banner":"","createdAt":0,
+ "defaultPermissions":896,
+ "channels":[{"id":"c_…","name":"geral","type":"text","category":"","topic":"","readOnly":false,"position":0}],
+ "roles":[{"id":"r_…","name":"Mod","color":"#aa00ff","permissions":64,"position":1}],
+ "memberCount":1,
+ "me":{"permissions":1023,"roles":[],"nick":"","mutedUntil":0}}
+```
+
+`channels` vem em ordem de `position` (0 primeiro); `roles`, do mais alto ao mais baixo. O convite
+nunca faz parte da view.
+
+### Eventos e presença
+
+- `welcome.spaces: [view]`.
+- `{t:"space.update", space: view}`: o servidor, os canais ou os cargos mudaram (todos os membros),
+  ou algo do próprio `me` mudou (só a pessoa), ou a pessoa entrou (as sessões dela).
+- `{t:"space.members", space:"s_…"}`: alguém entrou, saiu ou mudou; o app pede `space.members` de
+  novo. Quando alguém entra ou sai, os demais recebem só este evento: o `memberCount` da view deles
+  se atualiza pela lista.
+- `{t:"space.remove", id, reason}` com `left`, `kicked`, `banned` ou `deleted`.
+- Presença: `peer.spaces` traz os servidores em comum (a lista `peer.groups` continua só com
+  `publico` e grupos `g_…`). Ao entrar, sair, ser expulso ou banido, o servidor reenvia `peer` entre a
+  pessoa e os membros. Quando um servidor é apagado não há reenvio: o app tira o id dos `peers`.
+
+### Chat e chamadas em canal
+
+- Escrever (`chat.send`, `chat.edit` da própria, `chat.replaceFile` da própria, destino do
+  `chat.forward`, `chat.typing`): ser membro, não estar silenciado no servidor, ter `SEND` e, em canal
+  `readOnly`, `MANAGE_MESSAGES`.
+- `chat.react`: ser membro e não estar silenciado. `chat.pin`: `MANAGE_MESSAGES` (administrador ativo
+  também).
+- `route` com `to` ou `f.room` = canal: o servidor só entrega entre membros; `call` com
+  `joined:true` e `sig` exigem canal **de voz** e `CONNECT_VOICE` de quem envia; em `rooms`, as salas
+  de canal que um dos lados não pode ver são retiradas. O que não passa é descartado em silêncio. O
+  servidor não derruba uma ligação em andamento de quem perdeu o acesso: o app deve tirar a pessoa da
+  sala quando receber `space.remove` ou `space.members`.
+
+## Perfil, presença e mídia
+
+`{id, name, bio, statusText, status, accent, avatar, banner, updatedAt, lastSeen, firstSeen}`.
+`bio` ≤190, `statusText` ≤128, `status` = `online`, `idle`, `dnd` ou `invisible`, `accent` = `""` ou
+`#rrggbb`, `avatar`/`banner` = id de mídia ou `""`. O perfil nasce no `hello`.
+
+| Pedido | Campos | Resposta |
+|---|---|---|
+| `profile.set` | `bio?`, `statusText?`, `status?`, `accent?`, `avatar?`, `banner?` | `profile` |
+| `profile.get` | `id` | `profile` |
+| `profile.many` | `ids` (≤100) | `profiles` (só os que existem) |
+
+- Nos perfis **dos outros**, `status` é `offline` tanto para quem saiu quanto para quem está
+  invisível; só o próprio perfil mostra `invisible`. `lastSeen` não anda enquanto a pessoa está
+  invisível.
+- `{t:"profile.update", profile}` vai a todas as sessões (a própria recebe a sua visão). De quem está
+  invisível, só as próprias sessões recebem.
+- `welcome.profile` é o próprio perfil.
+- Presença (`peer` de `welcome`, `online` e `peer`) ganha `status`, `statusText`, `accent`, `avatar`,
+  `banner`, `profileAt` (= `updatedAt`) e `spaces`.
+- **Invisível:** fora de `welcome.peers`, sem `online` nem `peer`; ao ficar invisível os outros
+  recebem `offline`, ao voltar `online`. Não manda "digitando" nem "entregue", e os quadros
+  automáticos `rtt`, `profile` e `profile?` dela são descartados. Ler uma conversa continua marcando
+  como lida, e mensagens continuam chegando.
+
+### Fotos e GIFs
+
+- `POST /api/media`, corpo cru, `X-AV-Token`, `X-AV-Kind: avatar|banner|icon` → `201
+  {id,type,size,width,height,animated}`. Só WebP e GIF (animados ou não), reconhecidos pela
+  estrutura do arquivo. `avatar` e `icon`: até 1 MB e 512 × 512; `banner`: até 3 MB e 1920 × 1080.
+  Recusas: `400` tipo ou dimensão, `401` token, `413` grande demais, `415` formato, `429` mais de 20
+  envios em 10 minutos, `507` espaço cheio.
+- `GET /api/media/{id}` com `X-AV-Token` (qualquer pessoa conectada), `nosniff`. O conteúdo de um id
+  nunca muda.
+- A imagem é de quem enviou, do tipo declarado e usada **uma vez** (`profile.set` ou `space.media`);
+  a substituída é apagada. A que ninguém usar some em 1 hora, e cada pessoa guarda no máximo 10 sem
+  uso. Arquivos em `/data/media`; teto padrão de 1 GiB.
+
+## Busca, encaminhar e prévia da lista
+
+| Pedido | Campos | Resposta |
+|---|---|---|
+| `chat.search` | `q` (2–100), `chat?`, `from?`, `before?` (seq), `limit?` (≤50) | `messages` (mais nova primeiro), `next` |
+| `chat.forward` | `id`, `chats` (1–5), `nonce` | `messages` (uma por destino, na ordem pedida) |
+
+- A busca ignora maiúsculas e acentos, olha só o texto e só conversas que a pessoa lê. Examina no
+  máximo 20.000 mensagens por pedido: `next` diferente de 0 é o `before` para continuar, mesmo com
+  poucos ou nenhum resultado. Limite próprio: 10 seguidas, depois 1 a cada 2 s.
+- Encaminhar exige ler a origem e escrever em todos os destinos (tudo ou nada). A cópia é de quem
+  encaminha, com `forwarded: true`, sem resposta citada e sem notificar menções; os anexos não
+  expirados ganham ids novos. Cada destino conta como um envio no limite. Repetir o mesmo `nonce` não
+  duplica.
+- `chat.unread`: cada conversa com mensagens ganha `last: {from, name, text (≤80), ts, attachments}`.
+
+## Denúncias, auditoria, painel e configurações
+
+| Pedido | Campos | Resposta |
+|---|---|---|
+| `report.create` | `message?`, `person?` (ao menos um), `reason` (3–500) | `id` |
+| `admin.reports` | `status?` (`open`/`resolved`/`dismissed`), `offset?` | `reports` (50), `next` |
+| `admin.report.resolve` | `id`, `status` (`resolved`/`dismissed`), `note?` | `report` |
+| `admin.overview` | — | `online`, `sessions`, `people`, `spaces`, `messageCount`, `messageBytes`, `attachmentBytes`, `attachmentLimit`, `mediaBytes`, `mediaLimit`, `openReports`, `uptimeMs`, `memoryUsed`, `memoryMax` (heap) |
+| `admin.people` | `q?` (nome ou começo do id), `offset?` | `people` (50): `{id,name,online,banned,mutedUntil,admin,firstSeen,lastSeen}`, `next` |
+| `admin.spaces` | `offset?` | `spaces` (100): `{id,name,owner,ownerName,memberCount,channels,createdAt}`, `next` |
+| `admin.space.delete` | `space`, `confirm` (nome exato) | — |
+| `admin.audit` | `before?` (`at`) | `entries` (100) |
+| `admin.settings.get` | — | `settings` |
+| `admin.settings.set` | uma ou mais chaves | `settings` |
+
+Todos os `admin.*` exigem o modo administrador ativo.
+
+**Denúncia.** Só do que a pessoa consegue ler; guarda cópia do texto, da conversa e do autor, como
+estavam. A mesma denúncia ainda aberta devolve o mesmo `id`. Limite: 5 a cada 10 minutos por pessoa
+(20 por endereço); até 2.000 abertas. Cada denúncia: `{id,at,status,reason,reporter,reporterName,
+person,personName,message?,chat?,text?,messageTs?,attachments?,note?,resolvedBy?,resolvedAt?}`.
+Administradores ativos recebem `{t:"admin.report", report, openReports}` na criação e na resolução.
+
+**Auditoria.** `{at,by,byName,action,target,targetName,detail,space}`; `action` é o nome do pedido
+(`space.kick`, `channel.delete`, `chat.delete` de mensagem alheia, `chat.pin`, `chat.unpin`,
+`admin.ban`, `admin.settings.set`…), `space` é `""` nas ações do servidor. Teto de 5.000 linhas e 500
+por servidor; as ações do administrador do servidor são as últimas a sair.
+
+**Configurações.**
+
+| Chave | Valores | Padrão |
+|---|---|---|
+| `motd` | até 500 caracteres | `""` |
+| `spaceCreation` | `anyone` ou `admins` | `anyone` |
+| `maxUploadBytes` | 1 a 26.214.400 | 25 MiB |
+| `attachmentLimitBytes` | ≥ 100 MiB | `ATTACHMENT_STORAGE_LIMIT_BYTES` ou 10 GiB |
+| `mediaLimitBytes` | ≥ 50 MiB | `MEDIA_STORAGE_LIMIT_BYTES` ou 1 GiB |
+| `sendsPerTenSeconds` | 1 a 60 | 10 |
+
+`welcome.server` e o evento `{t:"server.settings", settings}` trazem só `motd`, `spaceCreation` e
+`maxUploadBytes`. Baixar `attachmentLimitBytes` apaga os anexos mais antigos até caber.
+
+## Limites de pedidos
+
+Pedidos que gravam: 30 seguidos e 3 por segundo por pessoa. Leituras novas e pesadas (`chat.unread`,
+`chat.pins`, `space.list`, `space.invite`, `space.preview`, `space.members`, `space.bans`,
+`space.audit`, `profile.get`, `profile.many`): 60 seguidas e 10 por segundo. Passou:
+"Muitas ações em pouco tempo. Espere alguns segundos e tente de novo." Uma conexão que deixa de ler
+(mais de 4 MB esperando envio, ou 256 KB quando o total passa de 24 MB) é encerrada com 4429.
 
 ## Pré-visualização de links (Open Graph)
 
@@ -120,8 +347,8 @@ o site não ver o endereço de quem lê.
 ## Armazenamento
 
 **Nenhuma mensagem é apagada automaticamente** — nem por idade, nem por tamanho. Mensagem só sai
-quando o autor ou um administrador a apaga, quando um administrador limpa uma conversa
-(`admin.clear`) ou apaga tudo (`admin.wipe`).
+quando o autor, um moderador do canal ou um administrador a apaga, quando um canal ou um servidor é
+apagado, quando um administrador limpa uma conversa (`admin.clear`) ou apaga tudo (`admin.wipe`).
 
 **O que se mede:** a soma, em bytes, das linhas de mensagem gravadas no SQLite — o JSON de cada
 mensagem como está no banco: texto, autor, horários, menções, reações, metadados de prévia de link
@@ -140,7 +367,34 @@ Administrador não expulsa, não silencia e não bane outro administrador. Banim
 vale para endereço público (loopback e rede privada são compartilhados) e só quando a pessoa está
 conectada no momento do banimento; offline, o banimento vale só para a identidade.
 
+Servidores, canais e cargos não são apagados pelo `admin.wipe`, só as mensagens. Um administrador
+com o modo ativo apaga um servidor inteiro com `admin.space.delete` (ou `space.delete`).
+
 **Apagar tudo** (`admin.wipe`): exige o modo ativo e `confirm: "APAGAR TUDO"` exatamente. Apaga todas
 as mensagens, os anexos delas (arquivo e registro) e o estado de leitura de todo mundo; anexos ainda
 não enviados ficam. Roda uma vez por vez (um segundo pedido durante a limpeza é recusado), recalcula
 os bytes, registra no log e espalha `{t:"chat.wiped"}` a todas as sessões `proto: 2`.
+
+## Memória (contêiner de 186 MB)
+
+As opções ficam no `relay/Dockerfile`. Num contêiner deste tamanho a JVM define o heap por
+`MinRAMPercentage`, e não por `MaxRAMPercentage`: as duas ficam em 30% (56 MB de heap). O banco usa
+4 conexões de leitura e 1 de escrita com 1 MiB de cache cada (`ANGATU_DB_POOL_SIZE`,
+`ANGATU_DB_CACHE_KIB`), o Jetty para em 64 threads (`Main`) e `MALLOC_ARENA_MAX=2` contém as arenas
+da biblioteca C no Linux.
+
+Medido em 27/11/2026, no Windows, com `-XX:MaxRAM=186m` e essas opções, base com 200 mil mensagens e
+carga sintética pesada por 90 s (500 conexões, 300 num mesmo servidor, 18 mensagens por segundo,
+buscas, anexos de 8 MB, GIFs de até 3 MB, perfis, sinalização e reconexões):
+
+| Medida | Opções anteriores | Atuais |
+|---|---|---|
+| Pico de working set | 259 MB | 176 MB |
+| Pico de memória privada (commit) | 252 MB | 163 MB |
+| Pico de working set privado | 239 MB | 155 MB |
+| Heap vivo depois de GC completo | — | 28 MB |
+| Threads | 297 | 110 |
+| Parado, sem ninguém conectado | 103 MB | 99 MB |
+
+A folga sobre 186 MB é de 31 MB no working set privado, a parte que o contêiner não consegue
+recuperar. Falta repetir a medida dentro do contêiner Linux.

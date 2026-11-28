@@ -6,6 +6,7 @@ import br.com.angatusistemas.lib.gson.GsonAPI;
 import br.com.angatusistemas.voicerelay.entities.ReadState;
 import br.com.angatusistemas.voicerelay.entities.StoredMessage;
 import br.com.angatusistemas.voicerelay.entities.StoredMessage.AttachmentRef;
+import br.com.angatusistemas.voicerelay.utils.Fields;
 import br.com.angatusistemas.voicerelay.utils.TextRules;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -49,6 +51,8 @@ public final class MessageStore {
         Saveable.createIndex(StoredMessage.class, "nonce");
         Saveable.query(StoredMessage.class, "CREATE INDEX IF NOT EXISTS " + TABLE + "_chat_seq ON " + TABLE + "(" + CHAT_COLUMN + ","
                 + SEQ_COLUMN + ")");
+        Saveable.query(StoredMessage.class, "CREATE INDEX IF NOT EXISTS " + TABLE + "_sender_seq ON " + TABLE + "(" + SENDER_COLUMN + ","
+                + SEQ_COLUMN + ")");
         List<StoredMessage> last = Saveable.query(StoredMessage.class, "SELECT data FROM " + TABLE + " ORDER BY " + SEQ_COLUMN + " DESC LIMIT 1");
         SEQ.set(last.isEmpty() ? 0 : last.getFirst().getSeq());
         migrateLegacy();
@@ -67,8 +71,8 @@ public final class MessageStore {
             }
             for (StoredMessage message : batch) {
                 JsonObject frame = parse(message.getFrame());
-                message.setText(TextRules.clamp(TextRules.clean(TextRules.string(frame, "text"))));
-                String name = TextRules.string(frame, "name");
+                message.setText(TextRules.clamp(TextRules.clean(Fields.text(frame, "text"))));
+                String name = Fields.text(frame, "name");
                 message.setName(name.isBlank() ? null : TextRules.name(name));
             }
             Saveable.saveAll(batch);
@@ -168,16 +172,53 @@ public final class MessageStore {
         return rows.stream().map(ChatRow::chat).filter(chat -> chat != null && chat.contains(person)).toList();
     }
 
-    public static Unread unread(String chat, String person, long readSeq, int cap, int mentionWindow) {
-        List<Unread> rows = Saveable.query(Unread.class, "SELECT json_object("
-                + "'count',(SELECT COUNT(*) FROM (SELECT 1 FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=? AND " + SEQ_COLUMN
-                + ">? AND " + SENDER_COLUMN + "<>? LIMIT ?)),"
-                + "'mentions',(SELECT COUNT(*) FROM (SELECT data AS d FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=? AND " + SEQ_COLUMN
-                + ">? AND " + SENDER_COLUMN + "<>? ORDER BY " + SEQ_COLUMN + " DESC LIMIT ?) m"
+    /* One row per conversation in a single query, each answered from the (chat, seq) index, however many there are. */
+    public static List<Unread> unread(List<String> chats, Map<String, Long> readSeqs, String person, int cap, int mentionWindow) {
+        String ofChat = " FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=v.column1";
+        String newer = ofChat + " AND " + SEQ_COLUMN + ">v.column2 AND " + SENDER_COLUMN + "<>?";
+        List<Object> args = new ArrayList<>(4 + chats.size() * 2);
+        args.add(person);
+        args.add(cap);
+        args.add(person);
+        args.add(mentionWindow);
+        args.add(person);
+        for (String chat : chats) {
+            args.add(chat);
+            args.add(readSeqs.getOrDefault(chat, 0L));
+        }
+        return Saveable.query(Unread.class, "SELECT json_object('chat',v.column1,"
+                + "'count',(SELECT COUNT(*) FROM (SELECT 1" + newer + " LIMIT ?)),"
+                + "'mentions',(SELECT COUNT(*) FROM (SELECT data AS d" + newer + " ORDER BY " + SEQ_COLUMN + " DESC LIMIT ?) m"
                 + " WHERE EXISTS (SELECT 1 FROM json_each(m.d,'$.mentions') WHERE value=?)),"
-                + "'lastSeq',COALESCE((SELECT MAX(" + SEQ_COLUMN + ") FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=?),0)) AS data",
-                chat, readSeq, person, cap, chat, readSeq, person, mentionWindow, person, chat);
-        return rows.getFirst();
+                + "'lastSeq',COALESCE((SELECT " + SEQ_COLUMN + ofChat + " ORDER BY " + SEQ_COLUMN + " DESC LIMIT 1),0)) AS data"
+                + " FROM (VALUES (?,?)" + ",(?,?)".repeat(chats.size() - 1) + ") AS v", args.toArray());
+    }
+
+    public static List<StoredMessage> bySeq(List<Long> seqs) {
+        if (seqs.isEmpty()) {
+            return List.of();
+        }
+        return Saveable.query(StoredMessage.class, "SELECT data FROM " + TABLE + " WHERE " + SEQ_COLUMN + " IN ("
+                + placeholders(seqs.size()) + ")", seqs.toArray());
+    }
+
+    /* A page of history before a sequence number, newest first, of one chat, of one author, or of everything; each case
+       walks an index, so a page costs the same however long the history is. */
+    static List<Candidate> candidates(String chat, String sender, long before, int limit) {
+        List<Object> args = new ArrayList<>(3);
+        String filter = "";
+        if (chat != null) {
+            filter = CHAT_COLUMN + "=? AND ";
+            args.add(chat);
+        } else if (sender != null) {
+            filter = SENDER_COLUMN + "=? AND ";
+            args.add(sender);
+        }
+        args.add(before);
+        args.add(limit);
+        return Saveable.query(Candidate.class, "SELECT json_object('id',id,'seq'," + SEQ_COLUMN + ",'chat'," + CHAT_COLUMN + ",'sender',"
+                + SENDER_COLUMN + ",'text',json_extract(data,'$.text')) AS data FROM " + TABLE + " WHERE " + filter + SEQ_COLUMN
+                + "<? ORDER BY " + SEQ_COLUMN + " DESC LIMIT ?", args.toArray());
     }
 
     /* Changes a stored message in one transaction and keeps the byte total in step with what was written. */
@@ -215,19 +256,27 @@ public final class MessageStore {
         return files.size();
     }
 
-    public static int clear(String chat) {
+    public static int clear(Collection<String> chats) {
         int removed = 0;
-        while (true) {
-            List<StoredMessage> batch = Saveable.query(StoredMessage.class, "SELECT data FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=? LIMIT ?",
-                    chat, BATCH);
-            if (batch.isEmpty()) {
-                break;
+        for (String chat : chats) {
+            while (true) {
+                List<StoredMessage> batch = Saveable.query(StoredMessage.class,
+                        "SELECT data FROM " + TABLE + " WHERE " + CHAT_COLUMN + "=? LIMIT ?", chat, BATCH);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                removeRows(batch);
+                removed += batch.size();
             }
-            removeRows(batch);
-            removed += batch.size();
         }
         BYTES.set(measure().bytes());
         return removed;
+    }
+
+    // Conversations that stop existing, such as the channels of a deleted space: messages, files and read cursors.
+    static void purge(Collection<String> chats) {
+        clear(chats);
+        Receipts.forget(chats);
     }
 
     /* Everything a legacy app missed, in order: legacy rows to them, and to any group they are in. */
@@ -294,18 +343,6 @@ public final class MessageStore {
         return Saveable.count(StoredMessage.class);
     }
 
-    /* A system property wins so tests can shrink limits; then the environment; anything unreadable keeps the default. */
-    static long setting(String property, String env, long fallback, long minimum) {
-        String value = System.getProperty(property);
-        if (value == null) {
-            value = System.getenv(env);
-        }
-        if (value == null || !value.strip().matches("\\d{1,18}")) {
-            return fallback;
-        }
-        return Math.max(minimum, Long.parseLong(value.strip()));
-    }
-
     static String placeholders(int count) {
         return count == 0 ? "NULL" : "?" + ",?".repeat(count - 1);
     }
@@ -316,7 +353,11 @@ public final class MessageStore {
     public record Wipe(int messages, int attachments) {
     }
 
-    public record Unread(long count, long mentions, long lastSeq) {
+    public record Unread(String chat, long count, long mentions, long lastSeq) {
+    }
+
+    // Only what a search looks at, so a page of history costs little memory.
+    record Candidate(String id, long seq, String chat, String sender, String text) {
     }
 
     private record ChatRow(String chat) {

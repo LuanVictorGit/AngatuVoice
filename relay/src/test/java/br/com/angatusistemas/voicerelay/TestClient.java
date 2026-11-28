@@ -28,6 +28,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 /**
  * A real app connection for tests: an Ed25519 identity, the challenge signed like the app does, and every frame it
@@ -38,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class TestClient implements WebSocket.Listener {
 
     static final HttpClient HTTP = HttpClient.newHttpClient();
+    static final String ADMIN_PASSWORD = "senha-de-teste-do-painel";
     private static final AtomicInteger REQUESTS = new AtomicInteger();
     static String base;
 
@@ -55,6 +57,7 @@ final class TestClient implements WebSocket.Listener {
         Path dir = Files.createTempDirectory("relay-test");
         System.setProperty("angatu.db", dir.resolve("database.db").toString());
         System.setProperty("angatu.attachments", dir.resolve("attachments").toString());
+        System.setProperty("angatu.media", dir.resolve("media").toString());
         System.setProperty("angatu.offline.grace", "200");
         System.setProperty("angatu.max.per.address", "512");
         int port;
@@ -148,8 +151,9 @@ final class TestClient implements WebSocket.Listener {
     }
 
     JsonObject next(String type) throws InterruptedException {
-        for (int i = 0; i < 50; i++) {
-            JsonObject f = frames.poll(200, TimeUnit.MILLISECONDS);
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            JsonObject f = frames.poll(100, TimeUnit.MILLISECONDS);
             if (f != null && type.equals(f.get("t").getAsString())) {
                 return f;
             }
@@ -196,6 +200,56 @@ final class TestClient implements WebSocket.Listener {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + base + path))
                 .header("X-AV-Token", welcome.get("http").getAsString()).GET().build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    /* A request that has to succeed, returning its answer. */
+    JsonObject ok(String type, String fields) throws InterruptedException {
+        JsonObject res = ask(type, fields);
+        if (!res.get("ok").getAsBoolean()) {
+            throw new AssertionError(type + " refused: " + res);
+        }
+        return res;
+    }
+
+    /* A request that has to be turned down, returning the text shown to the person. */
+    String refused(String type, String fields) throws InterruptedException {
+        JsonObject res = ask(type, fields);
+        if (res.get("ok").getAsBoolean()) {
+            throw new AssertionError(type + " was accepted: " + res);
+        }
+        return res.get("error").getAsString();
+    }
+
+    /* The first frame of a type that satisfies the condition. */
+    JsonObject await(String type, Predicate<JsonObject> wanted) throws InterruptedException {
+        while (true) {
+            JsonObject frame = next(type);
+            if (wanted.test(frame)) {
+                return frame;
+            }
+        }
+    }
+
+    HttpResponse<byte[]> picture(String kind, byte[] body) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + base + "/api/media"))
+                .header("X-AV-Token", welcome.get("http").getAsString())
+                .header("X-AV-Kind", kind)
+                .header("Content-Type", "application/octet-stream")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    static String nonce() {
+        return UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+    }
+
+    /* Sends a message that has to be accepted. */
+    JsonObject say(String chat, String text) throws InterruptedException {
+        return ok("chat.send", "\"chat\":\"" + chat + "\",\"nonce\":\"" + nonce() + "\",\"text\":\"" + text + "\"").getAsJsonObject("message");
+    }
+
+    JsonObject admin() throws InterruptedException {
+        return ok("admin.login", "\"password\":\"" + ADMIN_PASSWORD + "\"");
     }
 
     static JsonObject json(byte[] body) {

@@ -4,24 +4,22 @@ import br.com.angatusistemas.lib.database.Saveable;
 import br.com.angatusistemas.voicerelay.entities.Admin;
 import br.com.angatusistemas.voicerelay.entities.Ban;
 import br.com.angatusistemas.voicerelay.entities.Mute;
+import br.com.angatusistemas.voicerelay.utils.Fields;
+import br.com.angatusistemas.voicerelay.utils.Ids;
+import br.com.angatusistemas.voicerelay.utils.SlidingWindow;
 import br.com.angatusistemas.voicerelay.utils.TextRules;
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Administration: who proved the server's password, whether their administrator mode is on, and the powers that only
- * work while it is: kick, ban, mute, clear a chat or every message, and read the storage figures. Administrators cannot act on each other.
+ * work while it is: kick, ban, mute, clear a chat or every message, and the panel. Administrators cannot act on each other.
  *
  * @author Angatu Sistemas
  */
@@ -33,21 +31,22 @@ public final class AdminService {
     private static final int MAX_MUTE_MINUTES = 43_200;
     private static final int MAX_REASON = 200;
     private static final int MAX_BANS_LISTED = 500;
-    private static final Map<String, Deque<Long>> FAILURES = new ConcurrentHashMap<>();
+    private static final SlidingWindow FAILURES = new SlidingWindow(MAX_ATTEMPTS, ATTEMPT_WINDOW_MS);
 
     private AdminService() {
     }
 
     public static void start() {
         Saveable.createIndex(Ban.class, "address");
+        Saveable.createIndex(Admin.class, "active");
     }
 
     static JsonObject handle(Session session, String type, JsonObject frame) {
         if ("admin.login".equals(type)) {
-            return login(session, TextRules.string(frame, "password"));
+            return login(session, Fields.text(frame, "password"));
         }
         if ("admin.mode".equals(type)) {
-            return mode(session, frame.has("active") && frame.get("active").isJsonPrimitive() && frame.get("active").getAsBoolean());
+            return mode(session, Fields.flag(frame, "active"));
         }
         if (!powers(session.id)) {
             throw new Refusal("Ative o modo administrador para fazer isso.");
@@ -55,13 +54,13 @@ public final class AdminService {
         return switch (type) {
             case "admin.kick" -> kick(session, frame);
             case "admin.ban" -> ban(session, frame);
-            case "admin.unban" -> unban(frame);
+            case "admin.unban" -> unban(session, frame);
             case "admin.mute" -> mute(session, frame);
-            case "admin.clear" -> clear(frame);
+            case "admin.clear" -> clear(session, frame);
             case "admin.bans" -> bans();
             case "admin.stats" -> stats();
-            case "admin.wipe" -> wipe(frame);
-            default -> throw new Refusal("Este pedido não existe.");
+            case "admin.wipe" -> wipe(session, frame);
+            default -> AdminPanel.handle(session, type, frame);
         };
     }
 
@@ -72,12 +71,12 @@ public final class AdminService {
         }
         String byPerson = "id:" + session.id;
         String byAddress = "ip:" + session.address;
-        if (tooMany(byPerson) || tooMany(byAddress)) {
+        if (!FAILURES.fits(byPerson) || !FAILURES.fits(byAddress)) {
             throw new Refusal("Muitas tentativas. Tente de novo daqui a alguns minutos.");
         }
         if (!MessageDigest.isEqual(sha256(expected), sha256(password))) {
-            failed(byPerson);
-            failed(byAddress);
+            FAILURES.record(byPerson);
+            FAILURES.record(byAddress);
             throw new Refusal("Senha incorreta.");
         }
         Admin admin = Saveable.findById(Admin.class, session.id);
@@ -110,12 +109,18 @@ public final class AdminService {
         return answer;
     }
 
+    static void toActiveAdministrators(String json) {
+        Saveable.query(Admin.class, "SELECT data FROM " + Saveable.tableName(Admin.class) + " WHERE json_extract(data,'$.active')=1")
+                .forEach(admin -> NetHub.toPerson(admin.getId(), json, null));
+    }
+
     private static JsonObject kick(Session session, JsonObject frame) {
         String target = target(session, frame);
         JsonObject notice = new JsonObject();
         notice.addProperty("t", "kicked");
         notice.addProperty("reason", reason(frame));
         NetHub.dismiss(target, notice.toString(), NetHub.CLOSE_KICKED, "kicked");
+        AuditLog.record(session.id, "admin.kick", target, reason(frame), "");
         return new JsonObject();
     }
 
@@ -130,24 +135,23 @@ public final class AdminService {
         ban.setAt(System.currentTimeMillis());
         ban.save();
         NetHub.dismiss(target, "{\"t\":\"banned\"}", NetHub.CLOSE_REFUSED, "banned");
+        AuditLog.record(session.id, "admin.ban", target, ban.getReason(), "");
         return new JsonObject();
     }
 
-    private static JsonObject unban(JsonObject frame) {
-        String target = TextRules.string(frame, "id");
-        if (!NetHub.PERSON_ID.matcher(target).matches() || !Saveable.deleteById(Ban.class, target)) {
+    private static JsonObject unban(Session session, JsonObject frame) {
+        String target = Fields.text(frame, "id");
+        if (!Ids.matches(Ids.PERSON, target) || !Saveable.deleteById(Ban.class, target)) {
             throw new Refusal("Essa pessoa não está banida.");
         }
+        AuditLog.record(session.id, "admin.unban", target, "", "");
         return new JsonObject();
     }
 
     private static JsonObject mute(Session session, JsonObject frame) {
         String target = target(session, frame);
-        JsonElement minutesField = frame.get("minutes");
-        if (minutesField == null || !minutesField.isJsonPrimitive() || !minutesField.getAsJsonPrimitive().isNumber()) {
-            throw new Refusal("Informe por quantos minutos.");
-        }
-        long minutes = Math.clamp(minutesField.getAsLong(), 0, MAX_MUTE_MINUTES);
+        long minutes = Math.clamp(Fields.number(frame, "minutes").orElseThrow(() -> new Refusal("Informe por quantos minutos.")),
+                0, MAX_MUTE_MINUTES);
         long until = 0;
         if (minutes == 0) {
             Saveable.deleteById(Mute.class, target);
@@ -163,20 +167,22 @@ public final class AdminService {
         event.addProperty("t", "muted");
         event.addProperty("until", until);
         NetHub.toPerson(target, event.toString(), null);
+        AuditLog.record(session.id, "admin.mute", target, minutes == 0 ? "Silêncio retirado" : minutes + " min", "");
         return new JsonObject();
     }
 
-    private static JsonObject clear(JsonObject frame) {
-        String chat = TextRules.string(frame, "chat");
-        boolean valid = NetHub.PUBLIC_GROUP.equals(chat) || NetHub.GROUP_ID.matcher(chat).matches() || isDirect(chat);
+    private static JsonObject clear(Session session, JsonObject frame) {
+        String chat = Fields.text(frame, "chat");
+        boolean valid = NetHub.PUBLIC_GROUP.equals(chat) || Ids.matches(Ids.GROUP, chat) || Ids.matches(Ids.CHANNEL, chat) || isDirect(chat);
         if (!valid) {
             throw new Refusal("Conversa inválida.");
         }
-        int removed = MessageStore.clear(chat);
+        int removed = MessageStore.clear(List.of(chat));
         JsonObject event = new JsonObject();
         event.addProperty("t", "chat.cleared");
         event.addProperty("chat", chat);
         NetHub.toChat(chat, event.toString(), null);
+        AuditLog.record(session.id, "admin.clear", chat, removed + " mensagens", "");
         JsonObject answer = new JsonObject();
         answer.addProperty("removed", removed);
         return answer;
@@ -188,7 +194,7 @@ public final class AdminService {
         }
         String a = chat.substring(3, chat.indexOf('+'));
         String b = chat.substring(chat.indexOf('+') + 1);
-        return NetHub.PERSON_ID.matcher(a).matches() && NetHub.PERSON_ID.matcher(b).matches() && a.compareTo(b) <= 0;
+        return Ids.matches(Ids.PERSON, a) && Ids.matches(Ids.PERSON, b) && a.compareTo(b) <= 0;
     }
 
     private static JsonObject bans() {
@@ -219,8 +225,8 @@ public final class AdminService {
         return answer;
     }
 
-    private static JsonObject wipe(JsonObject frame) {
-        if (!WIPE_CONFIRMATION.equals(TextRules.string(frame, "confirm"))) {
+    private static JsonObject wipe(Session session, JsonObject frame) {
+        if (!WIPE_CONFIRMATION.equals(Fields.text(frame, "confirm"))) {
             throw new Refusal("Para apagar todas as mensagens, confirme digitando APAGAR TUDO.");
         }
         MessageStore.Wipe wipe = MessageStore.wipe();
@@ -228,6 +234,7 @@ public final class AdminService {
             throw new Refusal("Uma limpeza geral já está em andamento.");
         }
         NetHub.toEveryone("{\"t\":\"chat.wiped\"}");
+        AuditLog.record(session.id, "admin.wipe", "", wipe.messages() + " mensagens", "");
         JsonObject answer = new JsonObject();
         answer.addProperty("removed", wipe.messages());
         answer.addProperty("attachments", wipe.attachments());
@@ -235,8 +242,8 @@ public final class AdminService {
     }
 
     private static String target(Session session, JsonObject frame) {
-        String target = TextRules.string(frame, "id");
-        if (!NetHub.PERSON_ID.matcher(target).matches()) {
+        String target = Fields.text(frame, "id");
+        if (!Ids.matches(Ids.PERSON, target)) {
             throw new Refusal("Pessoa inválida.");
         }
         if (target.equals(session.id) || Saveable.exists(Admin.class, target)) {
@@ -246,8 +253,7 @@ public final class AdminService {
     }
 
     private static String reason(JsonObject frame) {
-        String reason = TextRules.clean(TextRules.string(frame, "reason")).replace('\n', ' ');
-        return reason.length() > MAX_REASON ? reason.substring(0, MAX_REASON) : reason;
+        return TextRules.truncate(TextRules.clean(Fields.text(frame, "reason")).replace('\n', ' '), MAX_REASON);
     }
 
     public static JsonObject status(String person) {
@@ -294,35 +300,8 @@ public final class AdminService {
         }
     }
 
-    private static boolean tooMany(String key) {
-        Deque<Long> failures = FAILURES.get(key);
-        if (failures == null) {
-            return false;
-        }
-        synchronized (failures) {
-            long now = System.currentTimeMillis();
-            while (!failures.isEmpty() && now - failures.peekFirst() > ATTEMPT_WINDOW_MS) {
-                failures.pollFirst();
-            }
-            return failures.size() >= MAX_ATTEMPTS;
-        }
-    }
-
-    private static void failed(String key) {
-        Deque<Long> failures = FAILURES.computeIfAbsent(key, k -> new ArrayDeque<>());
-        synchronized (failures) {
-            failures.addLast(System.currentTimeMillis());
-        }
-    }
-
-    public static void forgetOldFailures() {
-        long now = System.currentTimeMillis();
-        FAILURES.entrySet().removeIf(entry -> {
-            synchronized (entry.getValue()) {
-                Long last = entry.getValue().peekLast();
-                return last == null || now - last > ATTEMPT_WINDOW_MS;
-            }
-        });
+    static void forgetOldFailures() {
+        FAILURES.sweep();
     }
 
     private static byte[] sha256(String value) {

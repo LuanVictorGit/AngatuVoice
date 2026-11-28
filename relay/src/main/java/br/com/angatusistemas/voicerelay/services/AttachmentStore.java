@@ -2,21 +2,21 @@ package br.com.angatusistemas.voicerelay.services;
 
 import br.com.angatusistemas.lib.console.Console;
 import br.com.angatusistemas.lib.database.Saveable;
-import br.com.angatusistemas.lib.task.Task;
 import br.com.angatusistemas.voicerelay.entities.Attachment;
 import br.com.angatusistemas.voicerelay.entities.StoredMessage;
 import br.com.angatusistemas.voicerelay.entities.StoredMessage.AttachmentRef;
+import br.com.angatusistemas.voicerelay.utils.Ids;
 import br.com.angatusistemas.voicerelay.utils.MediaInfo;
 import br.com.angatusistemas.voicerelay.utils.MediaInfo.Media;
+import br.com.angatusistemas.voicerelay.utils.Uploads;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.regex.Pattern;
 
 /**
  * Files people attach to messages, kept on disk beside the database and outside the message storage count. Uploads are
@@ -37,10 +36,8 @@ public final class AttachmentStore {
 
     public static final long MAX_FILE_BYTES = 25L * 1024 * 1024;
     public static final long DEFAULT_LIMIT_BYTES = 10L * 1024 * 1024 * 1024;
-    public static final Pattern ID = Pattern.compile("[0-9a-f]{32}");
 
     private static final String TABLE = Saveable.tableName(Attachment.class);
-    private static final long CHECK_EVERY_MS = 3_600_000;
     private static final long UNBOUND_TTL_MS = 3_600_000;
     private static final int MAX_PENDING_PER_PERSON = 20;
     private static final int MAX_NAME = 200;
@@ -69,14 +66,6 @@ public final class AttachmentStore {
         BYTES.set(measure());
     }
 
-    public static void startChecks() {
-        Task.runTimerWithFixedDelay(() -> {
-            sweepUnbound();
-            enforceLimit();
-            AdminService.forgetOldFailures();
-        }, CHECK_EVERY_MS, CHECK_EVERY_MS);
-    }
-
     /* Beside the database, which in the container lives on the /data volume; tests point it somewhere of their own. */
     public static Path dir() {
         String configured = System.getProperty("angatu.attachments");
@@ -96,33 +85,20 @@ public final class AttachmentStore {
         if (pending(owner.id) >= MAX_PENDING_PER_PERSON) {
             throw new Refusal(429, "Há anexos demais esperando envio. Envie a mensagem ou espere alguns minutos.");
         }
-        String id = NetHub.randomHex(16);
+        long max = Settings.maxUploadBytes();
+        String id = Ids.randomHex(16);
         Path part = dir().resolve(id + ".part");
-        byte[] head = new byte[MediaInfo.HEAD_BYTES];
-        int headLength = 0;
-        long size = 0;
         boolean kept = false;
         try {
-            try (OutputStream out = Files.newOutputStream(part, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = body.read(buffer)) > 0) {
-                    if (headLength < head.length) {
-                        int copy = Math.min(read, head.length - headLength);
-                        System.arraycopy(buffer, 0, head, headLength, copy);
-                        headLength += copy;
-                    }
-                    size += read;
-                    if (size > MAX_FILE_BYTES) {
-                        throw new Refusal(413, "O arquivo passa de 25 MB.");
-                    }
-                    out.write(buffer, 0, read);
-                }
+            Uploads.Received received = Uploads.receive(body, part, max);
+            long size = received.size();
+            if (received.tooLarge()) {
+                throw new Refusal(413, tooLarge(max));
             }
             if (size == 0) {
                 throw new Refusal("O arquivo está vazio.");
             }
-            Media media = MediaInfo.sniff(head, headLength, declaredType);
+            Media media = MediaInfo.sniff(received.head(), received.headLength(), declaredType);
             if (media.refusal() != null) {
                 throw new Refusal(415, media.refusal());
             }
@@ -138,9 +114,7 @@ public final class AttachmentStore {
             attachment.setCreatedAt(System.currentTimeMillis());
             attachment.save();
             kept = true;
-            if (BYTES.addAndGet(size) > limit()) {
-                Thread.startVirtualThread(AttachmentStore::enforceLimit);
-            }
+            added(size);
             return attachment;
         } catch (IOException e) {
             throw new Refusal("O envio do arquivo foi interrompido. Tente de novo.");
@@ -150,6 +124,65 @@ public final class AttachmentStore {
                 discard(path(id));
             }
         }
+    }
+
+    public static String tooLarge(long max) {
+        return "O arquivo passa de " + Uploads.readableSize(max) + ".";
+    }
+
+    static void added(long bytes) {
+        if (BYTES.addAndGet(bytes) > limit()) {
+            Thread.startVirtualThread(AttachmentStore::enforceLimit);
+        }
+    }
+
+    /* New rows for files that already exist, for a forwarded message: the same bytes under another name, so deleting one
+       never takes the other away. Not saved yet; the caller binds them to the message. */
+    static List<Attachment> copy(List<AttachmentRef> refs, String owner) {
+        List<Attachment> copies = new ArrayList<>(refs.size());
+        boolean done = false;
+        try {
+            for (AttachmentRef ref : refs) {
+                Attachment original = find(ref.id());
+                if (original == null || !Files.exists(path(ref.id()))) {
+                    continue;
+                }
+                Attachment copy = new Attachment();
+                copy.setId(Ids.randomHex(16));
+                copy.setOwner(owner);
+                // The name the message shows, which a replaced text file keeps from the one it took the place of.
+                copy.setName(ref.name());
+                copy.setType(original.getType());
+                copy.setSize(original.getSize());
+                copy.setWidth(original.getWidth());
+                copy.setHeight(original.getHeight());
+                copy.setCreatedAt(System.currentTimeMillis());
+                link(path(ref.id()), path(copy.getId()));
+                copies.add(copy);
+            }
+            done = true;
+            return copies;
+        } catch (IOException e) {
+            Console.error("Could not copy an attachment: " + e.getMessage());
+            throw new Refusal("Não foi possível copiar os anexos. Tente de novo.");
+        } finally {
+            if (!done) {
+                discardCopies(copies);
+            }
+        }
+    }
+
+    // A second name for the same bytes costs no space; where the file system cannot, the bytes are copied.
+    private static void link(Path from, Path to) throws IOException {
+        try {
+            Files.createLink(to, from);
+        } catch (UnsupportedOperationException | FileSystemException e) {
+            Files.copy(from, to);
+        }
+    }
+
+    static void discardCopies(List<Attachment> copies) {
+        copies.forEach(copy -> discard(path(copy.getId())));
     }
 
     private static String name(String raw) {
@@ -195,7 +228,7 @@ public final class AttachmentStore {
     }
 
     private static List<Attachment> rows(Collection<String> ids) {
-        List<String> valid = ids.stream().filter(id -> ID.matcher(id).matches()).toList();
+        List<String> valid = ids.stream().filter(id -> Ids.matches(Ids.FILE, id)).toList();
         if (valid.isEmpty()) {
             return List.of();
         }
@@ -208,11 +241,11 @@ public final class AttachmentStore {
     }
 
     public static Attachment find(String id) {
-        return ID.matcher(id).matches() ? Saveable.findById(Attachment.class, id) : null;
+        return Ids.matches(Ids.FILE, id) ? Saveable.findById(Attachment.class, id) : null;
     }
 
     static void deleteRows(Collection<String> ids) {
-        List<String> valid = ids.stream().filter(id -> ID.matcher(id).matches()).toList();
+        List<String> valid = ids.stream().filter(id -> Ids.matches(Ids.FILE, id)).toList();
         if (!valid.isEmpty()) {
             Saveable.query(Attachment.class, "DELETE FROM " + TABLE + " WHERE id IN (" + MessageStore.placeholders(valid.size()) + ")",
                     valid.toArray());
@@ -221,7 +254,7 @@ public final class AttachmentStore {
 
     static void deleteFiles(Collection<String> ids) {
         for (String id : ids) {
-            if (ID.matcher(id).matches()) {
+            if (Ids.matches(Ids.FILE, id)) {
                 deleteQuietly(path(id));
             }
         }
@@ -328,7 +361,7 @@ public final class AttachmentStore {
     }
 
     public static long limit() {
-        return MessageStore.setting("angatu.attachment.limit", "ATTACHMENT_STORAGE_LIMIT_BYTES", DEFAULT_LIMIT_BYTES, 1);
+        return Settings.attachmentLimit();
     }
 
     private record Count(long n) {

@@ -7,8 +7,8 @@ import lombok.Getter;
 import lombok.Setter;
 
 /**
- * A chat message as the server keeps it: the only copy there is, read in pages by every app and removed only when the
- * message storage reaches its limit. Legacy rows also keep the signed frame old apps redeliver.
+ * A chat message as the server keeps it: the only copy there is, read in pages by every app and removed only by its
+ * author, a moderator or an administrator. Legacy rows also keep the signed frame old apps redeliver.
  *
  * @author Angatu Sistemas
  */
@@ -34,6 +34,7 @@ public final class StoredMessage extends Saveable {
     private String frame;
     private long pinned;
     private String pinnedBy;
+    private boolean forwarded;
 
     public List<String> getMentions() {
         return mentions == null ? List.of() : mentions;

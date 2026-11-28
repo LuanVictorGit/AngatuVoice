@@ -5,7 +5,11 @@ import br.com.angatusistemas.lib.database.Saveable;
 import br.com.angatusistemas.lib.gson.GsonAPI;
 import br.com.angatusistemas.lib.javalin.IP;
 import br.com.angatusistemas.voicerelay.entities.GroupRecord;
+import br.com.angatusistemas.voicerelay.entities.Profile;
+import br.com.angatusistemas.voicerelay.utils.Fields;
+import br.com.angatusistemas.voicerelay.utils.Ids;
 import br.com.angatusistemas.voicerelay.utils.TextRules;
+import br.com.angatusistemas.voicerelay.utils.TokenBuckets;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -19,12 +23,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -32,15 +36,17 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Who is online and on which devices, and getting frames to them. Chat requests are answered by the chat and admin
- * services; call signalling is passed along as it came to the person's most recent connection, and every app still
- * checks the signature on what it receives.
+ * Who is online and on which devices, and getting frames to them. Requests are answered by the services they name; call
+ * signalling is passed along as it came to the person's most recent connection, and every app still checks the signature
+ * on what it receives. Someone invisible is shown to nobody else.
  *
  * @author Angatu Sistemas
  */
@@ -51,9 +57,6 @@ public final class NetHub {
     public static final int CLOSE_REPLACED = 4409;
     public static final int CLOSE_KICKED = 4410;
     public static final int CLOSE_FLOOD = 4429;
-
-    static final Pattern PERSON_ID = Pattern.compile("[0-9a-f]{20}");
-    static final Pattern GROUP_ID = Pattern.compile("g_[0-9a-f]{16}");
 
     private static final String TURN_HOST = "voice.angatusistemas.com.br";
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{64}");
@@ -70,7 +73,6 @@ public final class NetHub {
     // A dropped socket usually comes straight back: nobody sees that person leave unless they stay gone.
     private static final long OFFLINE_GRACE_MS = Long.getLong("angatu.offline.grace", 12_000);
     private static final long TURN_TTL_SECONDS = 7 * 86_400;
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     // Each person's connections, oldest first, as immutable lists replaced whole so readers never see a half-made change.
     private static final Map<String, List<Session>> PEOPLE = new ConcurrentHashMap<>();
@@ -78,12 +80,26 @@ public final class NetHub {
     private static final Map<String, Session> BY_HTTP = new ConcurrentHashMap<>();
     private static final Map<String, Pending> PENDING = new ConcurrentHashMap<>();
     private static final Map<String, Integer> CONNECTIONS = new ConcurrentHashMap<>();
-    private static final Map<String, double[]> WRITE_BUCKETS = new ConcurrentHashMap<>();
-    private static final Set<String> WRITE_REQUESTS = Set.of("chat.send", "chat.edit", "chat.delete", "chat.react", "chat.pin", "chat.replaceFile");
-    private static final double WRITE_BURST = 30;
-    private static final double WRITES_PER_SECOND = 3;
+    private static final Set<String> WRITE_REQUESTS = Set.of("chat.send", "chat.edit", "chat.delete", "chat.react", "chat.pin",
+            "chat.replaceFile", "chat.forward", "space.create", "space.update", "space.media", "space.delete", "space.invite.reset",
+            "space.join", "space.leave", "space.transfer", "space.kick", "space.ban", "space.unban", "space.mute", "channel.create",
+            "channel.update", "channel.delete", "channel.reorder", "role.create", "role.update", "role.delete", "role.reorder",
+            "member.roles", "member.nick", "profile.set", "report.create");
+    // Reads that cost more than a page of messages.
+    private static final Set<String> BOUNDED_READS = Set.of("chat.unread", "chat.pins", "space.list", "space.invite", "space.preview",
+            "space.members", "space.bans", "space.audit", "profile.get", "profile.many");
+    // Frames an app sends on its own, to everyone: from someone invisible they would give them away.
+    private static final Set<String> PRESENCE_CHATTER = Set.of("rtt", "profile", "profile?");
+    private static final TokenBuckets WRITES = new TokenBuckets(30, 3);
+    private static final TokenBuckets READS = new TokenBuckets(60, 10);
+    // A fixed set of locks shared by everyone: enough that people rarely wait for each other, and nothing to clean up.
+    private static final ReentrantLock[] PRESENCE = Stream.generate(ReentrantLock::new).limit(64).toArray(ReentrantLock[]::new);
 
     private NetHub() {
+    }
+
+    private static ReentrantLock presenceTurn(String person) {
+        return PRESENCE[Math.floorMod(person.hashCode(), PRESENCE.length)];
     }
 
     public static void accept(WsConfig ws) {
@@ -95,6 +111,15 @@ public final class NetHub {
 
     public static int onlineCount() {
         return PEOPLE.size();
+    }
+
+    static int sessionCount() {
+        return BY_SOCKET.size();
+    }
+
+    static void sweep() {
+        WRITES.sweep();
+        READS.sweep();
     }
 
     private static void onConnect(WsContext ctx) {
@@ -111,9 +136,7 @@ public final class NetHub {
         ctx.session.setMaxTextMessageSize(MAX_TEXT_BYTES);
         ctx.session.setIdleTimeout(Duration.ofSeconds(IDLE_SECONDS));
         ctx.enableAutomaticPings(PING_SECONDS, TimeUnit.SECONDS);
-        byte[] nonce = new byte[32];
-        RANDOM.nextBytes(nonce);
-        String challenge = Base64.getEncoder().encodeToString(nonce);
+        String challenge = Base64.getEncoder().encodeToString(Ids.randomBytes(32));
         PENDING.put(ctx.sessionId(), new Pending(challenge));
         JsonObject hello = new JsonObject();
         hello.addProperty("t", "challenge");
@@ -153,15 +176,15 @@ public final class NetHub {
 
     private static void authenticate(WsContext ctx, JsonObject frame) {
         Pending pending = PENDING.remove(ctx.sessionId());
-        if (pending == null || !"hello".equals(string(frame, "t"))) {
+        if (pending == null || !"hello".equals(Fields.text(frame, "t"))) {
             ctx.closeSession(CLOSE_REFUSED, "bad hello");
             return;
         }
         byte[] pub;
         try {
-            pub = Base64.getDecoder().decode(string(frame, "pub"));
+            pub = Base64.getDecoder().decode(Fields.text(frame, "pub"));
             String signed = "AV3|auth|" + pending.challenge;
-            if (pub.length != 44 || !verify(pub, signed.getBytes(StandardCharsets.UTF_8), Base64.getDecoder().decode(string(frame, "sig")))) {
+            if (pub.length != 44 || !verify(pub, signed.getBytes(StandardCharsets.UTF_8), Base64.getDecoder().decode(Fields.text(frame, "sig")))) {
                 ctx.closeSession(CLOSE_REFUSED, "bad signature");
                 return;
             }
@@ -176,28 +199,20 @@ public final class NetHub {
             ctx.closeSession(CLOSE_REFUSED, "banned");
             return;
         }
-        int proto = frame.has("proto") && frame.get("proto").isJsonPrimitive() && frame.get("proto").getAsJsonPrimitive().isNumber()
-                ? frame.get("proto").getAsInt() : 1;
-        String device = DEVICE.matcher(string(frame, "device")).matches() ? string(frame, "device") : "";
-        String http = proto >= 2 ? randomHex(32) : null;
-        Session session = new Session(ctx, id, string(frame, "pub"), device, proto, address, http, TextRules.name(string(frame, "name")));
+        int proto = (int) Fields.number(frame, "proto", 1);
+        String device = Ids.matches(DEVICE, Fields.text(frame, "device")) ? Fields.text(frame, "device") : "";
+        String http = proto >= 2 ? Ids.randomHex(32) : null;
+        Session session = new Session(ctx, id, Fields.text(frame, "pub"), device, proto, address, http,
+                TextRules.name(Fields.text(frame, "name")));
         session.groups.addAll(provenGroups(frame));
         List<Session> replaced = new ArrayList<>();
-        boolean[] first = new boolean[1];
-        PEOPLE.compute(id, (key, list) -> {
-            List<Session> next = new ArrayList<>();
-            first[0] = list == null || list.isEmpty();
-            if (list != null) {
-                for (Session old : list) {
-                    (old.device.equals(device) ? replaced : next).add(old);
-                }
-            }
-            next.add(session);
-            return List.copyOf(next);
-        });
-        BY_SOCKET.put(ctx.sessionId(), session);
-        if (http != null) {
-            BY_HTTP.put(http, session);
+        // One change of presence at a time for each person: two devices arriving or leaving together cannot cross.
+        ReentrantLock turn = presenceTurn(id);
+        turn.lock();
+        try {
+            join(session, replaced);
+        } finally {
+            turn.unlock();
         }
         for (Session old : replaced) {
             forget(old);
@@ -205,9 +220,39 @@ public final class NetHub {
                 old.ctx.closeSession(CLOSE_REPLACED, "connected elsewhere");
             }
         }
-        ctx.send(welcome(session).toString());
-        Console.log("%s connected, version %s, proto %d, %d online", id.substring(0, 8), TextRules.name(string(frame, "version")), proto,
+        Console.log("%s connected, version %s, proto %d, %d online", id.substring(0, 8), TextRules.name(Fields.text(frame, "version")), proto,
                 PEOPLE.size());
+    }
+
+    /* Nothing is sent while the database's single write turn is held: with hundreds online, every message would wait. */
+    private static void join(Session session, List<Session> replaced) {
+        // Stored first, so whoever hears that the person arrived can already read their profile.
+        ProfileService.arrive(session.id, session.name);
+        boolean[] first = new boolean[1];
+        // One transaction: no change of membership can slip between reading the channels and being listed as online.
+        Profile profile = Saveable.computeInTransaction(() -> {
+            Profile stored = Saveable.findById(Profile.class, session.id);
+            session.look = ProfileService.look(stored);
+            SpaceSync.seatAll(session);
+            PEOPLE.compute(session.id, (key, list) -> {
+                List<Session> next = new ArrayList<>();
+                first[0] = list == null || list.isEmpty();
+                if (list != null) {
+                    for (Session old : list) {
+                        (old.device.equals(session.device) ? replaced : next).add(old);
+                    }
+                }
+                next.add(session);
+                return List.copyOf(next);
+            });
+            return stored;
+        });
+        BY_SOCKET.put(session.ctx.sessionId(), session);
+        if (session.http != null) {
+            BY_HTTP.put(session.http, session);
+        }
+        JsonObject welcome = welcome(session, profile);
+        SpaceSync.welcome(session, welcome);
         if (first[0]) {
             broadcastPresence(session);
         } else {
@@ -215,11 +260,11 @@ public final class NetHub {
         }
     }
 
-    private static JsonObject welcome(Session session) {
+    private static JsonObject welcome(Session session, Profile profile) {
         JsonArray peers = new JsonArray();
         for (String other : PEOPLE.keySet()) {
             Session latest = latest(other);
-            if (!other.equals(session.id) && latest != null) {
+            if (!other.equals(session.id) && latest != null && !latest.invisible()) {
                 peers.add(presence(latest, session));
             }
         }
@@ -236,6 +281,8 @@ public final class NetHub {
             welcome.addProperty("http", session.http);
             welcome.add("admin", AdminService.status(session.id));
             welcome.addProperty("mutedUntil", AdminService.mutedUntil(session.id));
+            welcome.add("profile", ProfileService.view(profile, true));
+            welcome.add("server", Settings.publicView());
         }
         return welcome;
     }
@@ -263,6 +310,7 @@ public final class NetHub {
         }
     }
 
+    // Only private groups are proved this way: a space channel is reached through membership alone.
     private static Set<String> provenGroups(JsonObject frame) {
         Set<String> groups = new HashSet<>();
         groups.add(PUBLIC_GROUP);
@@ -274,9 +322,9 @@ public final class NetHub {
             if (++seen > MAX_GROUPS || !el.isJsonObject()) {
                 break;
             }
-            String id = string(el.getAsJsonObject(), "id");
-            String token = string(el.getAsJsonObject(), "token");
-            if (!GROUP_ID.matcher(id).matches() || !TOKEN.matcher(token).matches()) {
+            String id = Fields.text(el.getAsJsonObject(), "id");
+            String token = Fields.text(el.getAsJsonObject(), "token");
+            if (!Ids.matches(Ids.GROUP, id) || !TOKEN.matcher(token).matches()) {
                 continue;
             }
             GroupRecord record = Saveable.findById(GroupRecord.class, id);
@@ -294,8 +342,8 @@ public final class NetHub {
     }
 
     private static void dispatch(Session session, JsonObject frame) {
-        String type = string(frame, "t");
-        if (type.startsWith("chat.") || type.startsWith("admin.")) {
+        String type = Fields.text(frame, "t");
+        if (type.indexOf('.') > 0) {
             request(session, type, frame);
             return;
         }
@@ -304,12 +352,14 @@ public final class NetHub {
             case "msg" -> ChatService.legacyMessage(session, frame);
             case "sync" -> ChatService.legacySync(session, frame);
             case "groups" -> {
-                session.groups.clear();
-                session.groups.addAll(provenGroups(frame));
+                Set<String> proven = provenGroups(frame);
+                session.groups.retainAll(proven);
+                session.groups.addAll(proven);
                 announceChange(session);
             }
             case "name" -> {
-                session.name = TextRules.name(string(frame, "name"));
+                session.name = TextRules.name(Fields.text(frame, "name"));
+                ProfileService.rename(session.id, session.name);
                 announceChange(session);
             }
             case "ping" -> {
@@ -331,16 +381,13 @@ public final class NetHub {
         if (!session.modern()) {
             return;
         }
-        String r = string(frame, "r");
-        if (r.length() > MAX_REQUEST_ID) {
-            r = r.substring(0, MAX_REQUEST_ID);
-        }
+        String r = TextRules.truncate(Fields.text(frame, "r"), MAX_REQUEST_ID);
         JsonObject answer;
         try {
-            if (WRITE_REQUESTS.contains(type) && !allowWrite(session.id)) {
+            if (WRITE_REQUESTS.contains(type) && !WRITES.take(session.id) || BOUNDED_READS.contains(type) && !READS.take(session.id)) {
                 throw new Refusal("Muitas ações em pouco tempo. Espere alguns segundos e tente de novo.");
             }
-            answer = type.startsWith("chat.") ? ChatService.handle(session, type, frame) : AdminService.handle(session, type, frame);
+            answer = answer(session, type, frame);
         } catch (Refusal refusal) {
             answer = failure(refusal.getMessage());
         } catch (RuntimeException e) {
@@ -360,21 +407,18 @@ public final class NetHub {
         session.send(res.toString());
     }
 
-    /* A token bucket per person, shared by all of their sessions: a burst is fine, a script flooding the chat is not. */
-    private static boolean allowWrite(String person) {
-        long now = System.nanoTime();
-        double[] allowed = new double[1];
-        WRITE_BUCKETS.compute(person, (key, bucket) -> {
-            double[] b = bucket == null ? new double[]{WRITE_BURST, now} : bucket;
-            b[0] = Math.min(WRITE_BURST, b[0] + (now - (long) b[1]) / 1e9 * WRITES_PER_SECOND);
-            b[1] = now;
-            if (b[0] >= 1) {
-                b[0] -= 1;
-                allowed[0] = 1;
-            }
-            return b;
-        });
-        return allowed[0] == 1;
+    private static JsonObject answer(Session session, String type, JsonObject frame) {
+        return switch (type.substring(0, type.indexOf('.'))) {
+            case "chat" -> ChatService.handle(session, type, frame);
+            case "admin" -> AdminService.handle(session, type, frame);
+            case "space" -> SpaceService.handle(session, type, frame);
+            case "channel" -> ChannelService.handle(session, type, frame);
+            case "role" -> RoleService.handle(session, type, frame);
+            case "member" -> "member.roles".equals(type) ? RoleService.handle(session, type, frame) : SpaceService.handle(session, type, frame);
+            case "profile" -> ProfileService.handle(session, type, frame);
+            case "report" -> ReportService.handle(session, type, frame);
+            default -> throw new Refusal("Este pedido não existe.");
+        };
     }
 
     private static JsonObject failure(String message) {
@@ -384,26 +428,69 @@ public final class NetHub {
         return failure;
     }
 
+    /* Signalling is passed along as it came. Two things are checked: a space channel is only reached by its members, and
+       only those allowed to connect start or negotiate its call; and someone invisible sends nothing that says so. */
     private static void route(Session from, JsonObject frame) {
-        String to = string(frame, "to");
+        String to = Fields.text(frame, "to");
         JsonElement payload = frame.get("f");
         if (payload == null || !payload.isJsonObject()) {
             return;
         }
-        String out = envelope(from.id, payload, 0).toString();
-        if (PERSON_ID.matcher(to).matches()) {
+        JsonObject f = payload.getAsJsonObject();
+        String kind = Fields.text(f, "t");
+        if (from.invisible() && PRESENCE_CHATTER.contains(kind)) {
+            return;
+        }
+        boolean joining = "sig".equals(kind) || "call".equals(kind) && Fields.flag(f, "joined");
+        String room = Fields.text(f, "room");
+        if (!mayUse(from, room, joining) || !mayUse(from, to, joining)) {
+            return;
+        }
+        // Written once however many receive it; only a list of calls may have to differ from one receiver to the next.
+        String whole = envelope(from.id, f, 0).toString();
+        if (Ids.matches(Ids.PERSON, to)) {
             Session target = latest(to);
             if (target != null) {
-                target.send(out);
+                deliver(from, target, f, room, whole);
             }
-        } else if ("*".equals(to) || from.groups.contains(to)) {
+        } else if ("*".equals(to) || from.groups.contains(to) || from.channels.containsKey(to)) {
             for (String person : PEOPLE.keySet()) {
                 Session target = latest(person);
-                if (target != null && !person.equals(from.id) && ("*".equals(to) || target.groups.contains(to))) {
-                    target.send(out);
+                if (target != null && !person.equals(from.id) && ("*".equals(to) || target.canRead(to))) {
+                    deliver(from, target, f, room, whole);
                 }
             }
         }
+    }
+
+    private static boolean mayUse(Session from, String chat, boolean joining) {
+        if (!Ids.matches(Ids.CHANNEL, chat)) {
+            return true;
+        }
+        return joining ? from.mayTalk(chat) : from.canRead(chat);
+    }
+
+    private static void deliver(Session from, Session target, JsonObject f, String room, String whole) {
+        if (Ids.matches(Ids.CHANNEL, room) && !target.canRead(room)) {
+            return;
+        }
+        // The list of calls someone is in names only the channels both sides take part in.
+        if (f.has("rooms") && f.get("rooms").isJsonArray()) {
+            JsonArray allowed = new JsonArray();
+            for (JsonElement el : f.getAsJsonArray("rooms")) {
+                String listed = el.isJsonObject() ? Fields.text(el.getAsJsonObject(), "room") : "";
+                if (!Ids.matches(Ids.CHANNEL, listed) || from.mayTalk(listed) && target.canRead(listed)) {
+                    allowed.add(el);
+                }
+            }
+            if (allowed.size() != f.getAsJsonArray("rooms").size()) {
+                JsonObject payload = f.deepCopy();
+                payload.add("rooms", allowed);
+                target.send(envelope(from.id, payload, 0).toString());
+                return;
+            }
+        }
+        target.send(whole);
     }
 
     static JsonObject envelope(String from, JsonElement payload, long seq) {
@@ -432,12 +519,16 @@ public final class NetHub {
             }
             return;
         }
-        for (List<Session> sessions : PEOPLE.values()) {
-            for (Session session : sessions) {
-                if (session.open() && session.canRead(chat)) {
-                    action.accept(session);
-                }
+        forEachSession(session -> {
+            if (session.open() && session.canRead(chat)) {
+                action.accept(session);
             }
+        });
+    }
+
+    static void forEachSession(Consumer<Session> action) {
+        for (List<Session> sessions : PEOPLE.values()) {
+            sessions.forEach(action);
         }
     }
 
@@ -450,13 +541,11 @@ public final class NetHub {
     }
 
     static void toEveryone(String json) {
-        for (List<Session> sessions : PEOPLE.values()) {
-            for (Session session : sessions) {
-                if (session.modern()) {
-                    session.send(json);
-                }
+        forEachSession(session -> {
+            if (session.modern()) {
+                session.send(json);
             }
-        }
+        });
     }
 
     static void toPerson(String person, String json, Session except) {
@@ -479,6 +568,12 @@ public final class NetHub {
             }
         }
         return null;
+    }
+
+    // Online as far as anyone else may know.
+    static boolean visible(String person) {
+        Session session = latest(person);
+        return session != null && !session.invisible();
     }
 
     /* Ends every connection of a person at once, telling each why first; nobody waits out the grace to see them gone. */
@@ -526,7 +621,13 @@ public final class NetHub {
                     return;
                 }
             }
-            leave(session);
+            ReentrantLock turn = presenceTurn(session.id);
+            turn.lock();
+            try {
+                leave(session);
+            } finally {
+                turn.unlock();
+            }
         });
     }
 
@@ -548,52 +649,128 @@ public final class NetHub {
             last[0] = next.isEmpty();
             return next.isEmpty() ? null : List.copyOf(next);
         });
-        if (last[0]) {
-            WRITE_BUCKETS.remove(session.id);
-            JsonObject offline = new JsonObject();
-            offline.addProperty("t", "offline");
-            offline.addProperty("id", session.id);
-            everyoneBut(session.id, offline.toString());
+        if (last[0] && !session.invisible()) {
+            ProfileService.depart(session.id);
+            everyoneBut(session.id, offline(session.id));
         }
+    }
+
+    /* Every device of the person takes the profile as it is stored now, and the others learn of it the way it should seem
+       to them. Read with the person's turn held, so two devices changing at once end in the same order everywhere. */
+    static void publishProfile(String person) {
+        ReentrantLock turn = presenceTurn(person);
+        turn.lock();
+        try {
+            changeLook(Saveable.findById(Profile.class, person));
+        } finally {
+            turn.unlock();
+        }
+    }
+
+    // Hiding looks like leaving, and showing up again like arriving.
+    private static void changeLook(Profile profile) {
+        List<Session> own = sessionsOf(profile.getId());
+        if (own.isEmpty()) {
+            return;
+        }
+        Session.Look before = own.getLast().look;
+        Session.Look after = ProfileService.look(profile);
+        own.forEach(session -> session.look = after);
+        toPerson(profile.getId(), profileUpdate(ProfileService.view(profile, true)), null);
+        Session latest = latest(profile.getId());
+        if (latest == null) {
+            return;
+        }
+        if (after.hidden()) {
+            if (!before.hidden()) {
+                everyoneBut(profile.getId(), offline(profile.getId()));
+            }
+            return;
+        }
+        if (before.hidden()) {
+            broadcastPresence(latest);
+        } else if (!before.equals(after)) {
+            announceChange(latest);
+        }
+        String update = profileUpdate(ProfileService.view(profile, false));
+        forEachSession(session -> {
+            if (session.modern() && !session.id.equals(profile.getId())) {
+                session.send(update);
+            }
+        });
+    }
+
+    private static String profileUpdate(JsonObject view) {
+        JsonObject event = new JsonObject();
+        event.addProperty("t", "profile.update");
+        event.add("profile", view);
+        return event.toString();
+    }
+
+    /* A person joined or left a space: whoever is in it sees their presence again, and they see everyone's, since the
+       spaces two people share are part of what each knows about the other. */
+    static void reintroduce(String person, Collection<String> others) {
+        List<String> rest = others.stream().filter(other -> !other.equals(person)).toList();
+        showTo(person, rest);
+        rest.forEach(other -> showTo(other, List.of(person)));
+    }
+
+    // With the subject's turn held, so nobody is shown as present after they were announced gone.
+    private static void showTo(String subject, List<String> viewers) {
+        ReentrantLock turn = presenceTurn(subject);
+        turn.lock();
+        try {
+            Session shown = latest(subject);
+            if (shown != null && !shown.invisible()) {
+                viewers.forEach(person -> sessionsOf(person).forEach(viewer -> viewer.send(peerFrame("peer", shown, viewer))));
+            }
+        } finally {
+            turn.unlock();
+        }
+    }
+
+    private static String offline(String person) {
+        JsonObject offline = new JsonObject();
+        offline.addProperty("t", "offline");
+        offline.addProperty("id", person);
+        return offline.toString();
     }
 
     private static void everyoneBut(String person, String json) {
-        for (List<Session> sessions : PEOPLE.values()) {
-            for (Session other : sessions) {
-                if (!other.id.equals(person)) {
-                    other.send(json);
-                }
+        forEachSession(other -> {
+            if (!other.id.equals(person)) {
+                other.send(json);
             }
-        }
+        });
     }
 
     private static void broadcastPresence(Session session) {
-        for (List<Session> sessions : PEOPLE.values()) {
-            for (Session other : sessions) {
-                if (!other.id.equals(session.id) && other.open()) {
-                    JsonObject online = new JsonObject();
-                    online.addProperty("t", "online");
-                    online.add("peer", presence(session, other));
-                    other.send(online.toString());
-                }
-            }
-        }
+        announce("online", session);
     }
 
     private static void announceChange(Session session) {
-        for (List<Session> sessions : PEOPLE.values()) {
-            for (Session other : sessions) {
-                if (!other.id.equals(session.id) && other.open()) {
-                    JsonObject changed = new JsonObject();
-                    changed.addProperty("t", "peer");
-                    changed.add("peer", presence(session, other));
-                    other.send(changed.toString());
-                }
-            }
-        }
+        announce("peer", session);
     }
 
-    /* Only the groups the two have in common: being in a private group is nobody else's business. */
+    private static void announce(String type, Session session) {
+        if (session.invisible()) {
+            return;
+        }
+        forEachSession(other -> {
+            if (!other.id.equals(session.id) && other.open()) {
+                other.send(peerFrame(type, session, other));
+            }
+        });
+    }
+
+    private static String peerFrame(String type, Session person, Session viewer) {
+        JsonObject frame = new JsonObject();
+        frame.addProperty("t", type);
+        frame.add("peer", presence(person, viewer));
+        return frame.toString();
+    }
+
+    /* Only the groups and spaces the two have in common: being in a private one is nobody else's business. */
     private static JsonObject presence(Session person, Session viewer) {
         JsonObject peer = new JsonObject();
         peer.addProperty("id", person.id);
@@ -602,6 +779,19 @@ public final class NetHub {
         JsonArray shared = new JsonArray();
         person.groups.stream().filter(viewer.groups::contains).forEach(shared::add);
         peer.add("groups", shared);
+        if (viewer.modern()) {
+            // Apart from the groups: apps up to 2.4.0 drop a group list that grows past 128 entries.
+            JsonArray spaces = new JsonArray();
+            person.spaces.stream().filter(viewer.spaces::contains).forEach(spaces::add);
+            peer.add("spaces", spaces);
+            Session.Look look = person.look;
+            peer.addProperty("status", look.status());
+            peer.addProperty("statusText", look.statusText());
+            peer.addProperty("accent", look.accent());
+            peer.addProperty("avatar", look.avatar());
+            peer.addProperty("banner", look.banner());
+            peer.addProperty("profileAt", look.updatedAt());
+        }
         return peer;
     }
 
@@ -622,16 +812,6 @@ public final class NetHub {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
-    }
-
-    static String randomHex(int bytes) {
-        byte[] random = new byte[bytes];
-        RANDOM.nextBytes(random);
-        return HexFormat.of().formatHex(random);
-    }
-
-    static String string(JsonObject o, String key) {
-        return TextRules.string(o, key);
     }
 
     private record Pending(String challenge) {

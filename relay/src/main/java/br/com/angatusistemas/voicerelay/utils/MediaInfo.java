@@ -48,37 +48,42 @@ public final class MediaInfo {
         if (length < 30) {
             return Media.refused("A imagem WebP está corrompida.");
         }
-        int width;
-        int height;
+        int[] size = null;
         if (startsWith(h, length, 12, 'V', 'P', '8', ' ')) {
-            if (!startsWith(h, length, 23, 0x9D, 0x01, 0x2A)) {
-                return Media.refused("A imagem WebP está corrompida.");
-            }
-            width = le16(h, 26) & 0x3FFF;
-            height = le16(h, 28) & 0x3FFF;
+            size = vp8Size(h, 20);
         } else if (startsWith(h, length, 12, 'V', 'P', '8', 'L')) {
-            if ((h[20] & 0xFF) != 0x2F) {
-                return Media.refused("A imagem WebP está corrompida.");
-            }
-            int b0 = h[21] & 0xFF;
-            int b1 = h[22] & 0xFF;
-            int b2 = h[23] & 0xFF;
-            int b3 = h[24] & 0xFF;
-            width = 1 + (((b1 & 0x3F) << 8) | b0);
-            height = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6));
+            size = vp8lSize(h, 20);
         } else if (startsWith(h, length, 12, 'V', 'P', '8', 'X')) {
-            width = 1 + le24(h, 24);
-            height = 1 + le24(h, 27);
-        } else {
+            size = vp8xSize(h, 20);
+        }
+        if (size == null || size[0] <= 0 || size[1] <= 0) {
             return Media.refused("A imagem WebP está corrompida.");
         }
-        if (width <= 0 || height <= 0) {
-            return Media.refused("A imagem WebP está corrompida.");
-        }
-        if (width > 2560 || height > 2560) {
+        if (size[0] > 2560 || size[1] > 2560) {
             return Media.refused("A imagem passa de 2.560 pixels. Atualize o app para enviá-la reduzida.");
         }
-        return new Media("image/webp", width, height, null);
+        return new Media("image/webp", size[0], size[1], null);
+    }
+
+    // Width and height from the data of each kind of WebP picture chunk, starting at its first byte; null when damaged.
+    static int[] vp8Size(byte[] data, int at) {
+        boolean signed = (data[at + 3] & 0xFF) == 0x9D && data[at + 4] == 0x01 && data[at + 5] == 0x2A;
+        return signed ? new int[]{le16(data, at + 6) & 0x3FFF, le16(data, at + 8) & 0x3FFF} : null;
+    }
+
+    static int[] vp8lSize(byte[] data, int at) {
+        if ((data[at] & 0xFF) != 0x2F) {
+            return null;
+        }
+        int b0 = data[at + 1] & 0xFF;
+        int b1 = data[at + 2] & 0xFF;
+        int b2 = data[at + 3] & 0xFF;
+        int b3 = data[at + 4] & 0xFF;
+        return new int[]{1 + (((b1 & 0x3F) << 8) | b0), 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))};
+    }
+
+    static int[] vp8xSize(byte[] data, int at) {
+        return new int[]{1 + le24(data, at + 4), 1 + le24(data, at + 7)};
     }
 
     /* WebM and MP4 hold sound or picture alike: a recording the app declares as audio stays audio, everything else is video. */
@@ -124,11 +129,11 @@ public final class MediaInfo {
         return true;
     }
 
-    private static int le16(byte[] h, int offset) {
+    static int le16(byte[] h, int offset) {
         return (h[offset] & 0xFF) | (h[offset + 1] & 0xFF) << 8;
     }
 
-    private static int le24(byte[] h, int offset) {
+    static int le24(byte[] h, int offset) {
         return (h[offset] & 0xFF) | (h[offset + 1] & 0xFF) << 8 | (h[offset + 2] & 0xFF) << 16;
     }
 
