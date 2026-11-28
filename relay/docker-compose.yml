@@ -2,7 +2,7 @@ services:
   relay:
     build: .
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 186m
     environment:
       - TURN_SECRET=${TURN_SECRET}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD}
