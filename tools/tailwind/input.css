@@ -17,4 +17,10 @@
   --color-info: var(--av-info);
   --font-sans: var(--av-font);
   --font-mono: var(--av-mono);
+  /* The type follows the size chosen in Appearance; spacing does not, so the layout keeps its measures. */
+  --text-xs: calc(0.75rem * var(--av-fs, 1));
+  --text-sm: calc(0.875rem * var(--av-fs, 1));
+  --text-base: calc(1rem * var(--av-fs, 1));
+  --text-lg: calc(1.125rem * var(--av-fs, 1));
+  --text-xl: calc(1.25rem * var(--av-fs, 1));
 }

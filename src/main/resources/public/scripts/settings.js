@@ -25,8 +25,11 @@
     BracketLeft: "OPEN_BRACKET", BracketRight: "CLOSE_BRACKET",
   };
   let panel = null;
+  let release = null;
   let current = "app";
+  let drawing = 0;
   let stopMicTest = null;
+  let stopCapture = null;
 
   const value = (key) => AV.state.settings[key];
 
@@ -53,8 +56,8 @@
     return row(title, desc, E("label", { class: "switch" }, input, E("span")));
   }
 
-  function select(key, title, desc, options) {
-    const node = E("select", { class: "input w-56", "aria-label": title, onchange: (e) => save(key, e.target.value) },
+  function select(key, title, desc, options, after) {
+    const node = E("select", { class: "input w-56", "aria-label": title, onchange: (e) => save(key, e.target.value).then(after) },
       options.map(([v, label]) => E("option", { value: v, selected: v === value(key) }, label)));
     return row(title, desc, node);
   }
@@ -107,10 +110,10 @@
       E("div", { class: "flex items-center gap-2" }, picker, E("button", { class: "btn", onclick: play }, "Tocar")));
   }
 
-  function range(key, title, desc, min, max, unit) {
+  function range(key, title, desc, min, max, unit, step, preview) {
     const out = E("span", { class: "mono w-14 text-right" }, value(key) + unit);
-    const input = E("input", { type: "range", min, max, step: 1, class: "w-44", "aria-label": title,
-      oninput: (e) => { out.textContent = e.target.value + unit; },
+    const input = E("input", { type: "range", min, max, step: step || 1, class: "w-44", "aria-label": title,
+      oninput: (e) => { out.textContent = e.target.value + unit; if (preview) preview(e.target.value); },
       onchange: (e) => save(key, e.target.value) });
     input.value = value(key);
     return row(title, desc, E("div", { class: "flex items-center gap-3" }, input, out));
@@ -121,11 +124,12 @@
     const show = () => { button.textContent = value(key) || "Não definido"; };
     show();
     button.addEventListener("click", () => {
+      if (stopCapture) stopCapture();
       button.textContent = "Pressione as teclas…";
       const onKey = (e) => {
         e.preventDefault();
         if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
-        document.removeEventListener("keydown", onKey, true);
+        stopCapture();
         if (e.key === "Escape") { show(); return; }
         if (e.key === "Backspace") { save(key, "").then(show); return; }
         const token = tokenOf(e.code);
@@ -136,6 +140,7 @@
         if (clash) { AV.toast("Essas teclas já são usadas por outro atalho.", "error"); show(); return; }
         save(key, [...mods, token].join("+")).then(show);
       };
+      stopCapture = () => { document.removeEventListener("keydown", onKey, true); stopCapture = null; show(); };
       document.addEventListener("keydown", onKey, true);
     });
     return row(title, desc, button);
@@ -195,7 +200,7 @@
         }
       }
     });
-    const loopbackOption = E("label", { class: "flex items-center gap-2 cursor-pointer text-sm" },
+    const loopbackOption = E("label", { class: "flex cursor-pointer flex-wrap items-center gap-2 text-sm pointer-coarse:min-h-11" },
       loopbackToggle,
       E("span", { class: "font-semibold" }, "Escutar o próprio áudio"),
       E("span", { class: "text-xs text-muted" }, "(ideal usar fones de ouvido para evitar microfonia)")
@@ -262,6 +267,42 @@
       E("div", { class: "meter" }, meter), status, loopbackOption, E("div", { class: "flex gap-2 pt-1" }, start, chime));
   }
 
+  /* ---- appearance ---- */
+
+  const THEMES = [["dark", "Escuro"], ["light", "Claro"], ["midnight", "Meia-noite"]];
+  const ACCENTS = [["amber", "Âmbar"], ["coral", "Coral"], ["pink", "Rosa"], ["violet", "Violeta"], ["blue", "Azul"], ["teal", "Turquesa"], ["green", "Verde"]];
+
+  /* Radio buttons with a face of their own: the browser already gives them arrows, focus and the group name. */
+  function choices(key, title, options, face, after) {
+    return E("div", { class: "row flex-col !items-stretch" }, E("div", { class: "font-semibold", id: "label-" + key }, title),
+      E("div", { class: "choice-group" + (key === "theme" ? " themes" : ""), role: "radiogroup", "aria-labelledby": "label-" + key }, options.map(([v, label]) => {
+        const input = E("input", { type: "radio", name: key, value: v, "aria-label": label, onchange: () => { save(key, v); if (after) after(v); } });
+        input.checked = value(key) === v;
+        return E("label", { class: "choice", title: label }, input, face(v, label));
+      })));
+  }
+
+  function appearanceTab(body) {
+    const themeFace = (v, label) => E("span", { class: "theme-card", "data-theme": v, "data-accent": value("ui.accent"), "aria-hidden": "true" },
+      E("span", { class: "theme-sample" }, E("i"), E("span", {}, E("b"), E("b"))), label);
+    const accentFace = (v) => E("span", { class: "swatch", "data-accent": v, "aria-hidden": "true" }, AV.icon("check", "ic-sm"));
+    const showAccent = (v) => body.querySelectorAll(".theme-card").forEach((card) => { card.dataset.accent = v; });
+    const gifNote = AV.display.gifMode() === "hover" ? "só com o mouse em cima" : "sempre animados";
+    body.append(
+      choices("theme", "Tema", THEMES, themeFace),
+      choices("ui.accent", "Cor de destaque", ACCENTS, accentFace, showAccent),
+      range("ui.fontScale", "Tamanho da fonte", "Vale para os textos do aplicativo inteiro.", 90, 125, "%", 5,
+        (v) => AV.display.apply({ ...AV.state.settings, "ui.fontScale": v })),
+      E("p", { class: "type-sample mt-1 mb-2 text-sm" }, E("b", {}, "Amostra: "), "é assim que as mensagens aparecem na conversa."),
+      select("ui.density", "Densidade", "Compacta mostra mais mensagens e conversas na mesma tela.", [["comfortable", "Confortável"], ["compact", "Compacta"]]),
+      toggle("ui.reduceMotion", "Reduzir movimento", "Desliga animações e transições. O modo leve e a opção de acessibilidade do Windows fazem o mesmo."),
+      E("h3", { class: "mt-6 mb-1 font-bold" }, "Desempenho"),
+      select("ui.performance", "Modo de desempenho", "O modo leve corta animações, sombras e transições e guarda menos mensagens na tela. No automático, este computador usa o modo "
+        + (AV.display.weakMachine ? "leve." : "completo."), [["auto", "Automático"], ["full", "Completo"], ["light", "Leve"]], render),
+      select("ui.gifs", "GIFs animados", "Fora da tela ou com a janela sem foco, eles sempre ficam parados. Agora: " + (value("ui.gifs") === "never" ? "sempre parados" : gifNote) + ".",
+        [["", "Automático"], ["always", "Sempre animados"], ["hover", "Só com o mouse em cima"], ["never", "Sempre parados"]], render));
+  }
+
   function videoTab(body) {
     const monitors = (AV.state.monitors || []).map((m, i) => [String(i), "Monitor " + (i + 1) + (m.primary ? " (principal)" : "")]);
     body.append(
@@ -312,7 +353,6 @@
       toggle("startMinimized", "Iniciar escondido na bandeja", "Abre sem mostrar a janela, mas já conectado e recebendo chamadas."),
       toggle("minimizeToTray", "Minimizar para a bandeja", "Ao minimizar, a janela sai também da barra de tarefas e fica só na bandeja."),
       toggle("closeToTray", "Fechar para a bandeja", "O botão de fechar só esconde a janela, e você continua recebendo chamadas. Para encerrar de verdade, use Sair no ícone da bandeja."),
-      select("theme", "Tema", "", [["dark", "Escuro"], ["light", "Claro"]]),
       toggle("notifications", "Notificações", "Avisa sobre mensagens e entradas quando a janela está em segundo plano."),
       toggle("privacy.preview", "Mostrar o texto nas notificações", "Desligado, a notificação só diz que chegou uma mensagem."),
       toggle("overlay.enabled", "Mostrar quem está falando no canto da tela", "Durante uma chamada, com o Angatu Voice em segundo plano, um aviso discreto mostra quem fala."),
@@ -420,7 +460,7 @@
           E("div", {}, E("div", { class: "text-lg font-bold" }, "Versão " + u.current), E("div", { class: "text-muted" }, u.message || UPDATE_TEXT[u.state] || "")),
           E("span", { class: "chip" }, "Canal " + (value("update.channel") === "beta" ? "beta" : "estável"))),
         u.available && E("div", { class: "mt-3" }, "Versão disponível: ", E("b", {}, u.available), u.size ? " (" + AV.bytes(u.size) + ")" : ""),
-        u.state === "downloading" && E("div", { class: "mt-3" }, E("div", { class: "progress" }, bar), E("small", { class: "text-muted" }, AV.bytes(u.received) + " de " + AV.bytes(u.size))),
+        u.state === "downloading" && E("div", { class: "mt-3" }, E("div", { class: "progress", "data-update-progress": true }, bar), E("small", { class: "text-muted" }, AV.bytes(u.received) + " de " + AV.bytes(u.size))),
         u.notes && E("pre", { class: "selectable mt-3 whitespace-pre-wrap text-sm text-muted" }, u.notes),
         E("div", { class: "mt-4 flex flex-wrap gap-2" },
           E("button", { class: "btn", disabled: busy, onclick: () => AV.api("POST", "/api/update/check").catch(AV.fail) }, AV.icon("refresh", "ic-sm"), "Verificar atualizações")),
@@ -439,7 +479,7 @@
 
   function aboutTab(body) {
     body.append(E("div", { class: "flex flex-col items-center gap-3 py-8 text-center" },
-      E("img", { src: "/assets/icon-256.png", width: 96, height: 96, alt: "Angatu Voice", draggable: "false" }),
+      E("img", { src: "/assets/icon-256.png", width: 96, height: 96, alt: "Angatu Voice", draggable: "false", loading: "lazy", decoding: "async" }),
       E("div", { class: "text-xl font-bold" }, "Angatu Voice"), E("div", { class: "text-muted" }, "Versão " + AV.state.version),
       E("p", { class: "max-w-sm text-muted" }, "Conversa por voz, texto e tela."),
       AV.brandMark("mt-2 flex items-center gap-2"),
@@ -509,35 +549,86 @@
       } }]);
   }
 
-  const TABS = [["app", "Aplicativo", appTab], ["audio", "Áudio", audioTab], ["hotkeys", "Atalhos", hotkeysTab], ["soundboard", "Painel de sons", soundboardTab], ["video", "Vídeo", videoTab],
+  const TABS = [["app", "Aplicativo", appTab], ["appearance", "Aparência", appearanceTab], ["audio", "Áudio", audioTab], ["hotkeys", "Atalhos", hotkeysTab], ["soundboard", "Painel de sons", soundboardTab], ["video", "Vídeo", videoTab],
     ["network", "Rede", networkTab], ["admin", "Administração", adminTab], ["update", "Atualizações", updateTab], ["about", "Sobre", aboutTab]];
 
+  function letGo() {
+    if (stopMicTest) stopMicTest();
+    if (stopCapture) stopCapture();
+  }
+
+  /* Some tabs wait for the app or for the devices: only the latest request reaches the screen. */
   async function render() {
     if (!panel) return;
-    if (stopMicTest) stopMicTest();
+    letGo();
+    const ticket = ++drawing;
     const content = panel.querySelector("[data-content]");
     const body = E("div", { class: "mx-auto max-w-2xl" });
     const [, title, build] = TABS.find((t) => t[0] === current);
     body.append(E("h2", { class: "mb-2 text-xl font-bold" }, title));
+    panel.querySelectorAll("[role=tab]").forEach((t) => {
+      const on = t.dataset.tab === current;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      if (on) t.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
     await build(body);
+    if (!panel || ticket !== drawing) return;
+    // A redraw keeps the reader where they were, and the keyboard on the same control.
+    const same = content.dataset.tab === current;
+    const at = same ? content.scrollTop : 0;
+    const active = document.activeElement;
+    const label = same && content.contains(active) ? active.getAttribute("aria-label") : null;
+    content.dataset.tab = current;
     content.replaceChildren(body);
-    panel.querySelectorAll("[role=tab]").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tab === current)));
+    content.scrollTop = at;
+    if (label) {
+      const next = body.querySelector('[aria-label="' + CSS.escape(label) + '"]');
+      if (next) next.focus({ preventScroll: true });
+    }
+  }
+
+  function open(id) {
+    current = id;
+    render();
+  }
+
+  /* The tabs are one stop for Tab; the arrows move between them. */
+  function onTabKey(e) {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const at = TABS.findIndex((t) => t[0] === current);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : (at + step + TABS.length) % TABS.length;
+    open(TABS[next][0]);
+    panel.querySelector('[data-tab="' + TABS[next][0] + '"]').focus();
   }
 
   AV.openSettings = function (tab) {
     if (panel) return;
     current = tab || "app";
-    const close = () => { if (stopMicTest) stopMicTest(); panel.remove(); panel = null; document.removeEventListener("keydown", onKey); };
-    const onKey = (e) => { if (e.key === "Escape" && !document.querySelector(".overlay")) close(); };
-    panel = E("div", { class: "fixed inset-0 z-40 flex flex-col bg-bg0 md:flex-row", role: "dialog", "aria-label": "Configurações" },
-      E("nav", { class: "flex flex-none gap-1 overflow-x-auto border-b border-line bg-bg1 p-3 md:w-64 md:flex-col md:border-b-0 md:border-r", role: "tablist" },
-        E("div", { class: "hidden px-3 pb-2 pt-3 text-xs font-bold uppercase tracking-wider text-faint md:block" }, "Configurações"),
-        TABS.map(([id, label]) => E("button", { class: "tab", role: "tab", dataset: { tab: id }, onclick: () => { current = id; render(); } }, label))),
-      E("div", { class: "relative min-h-0 flex-1 overflow-y-auto p-6 md:p-10", "data-content": "" }),
-      E("button", { class: "btn btn-ghost btn-icon absolute right-4 top-4", "aria-label": "Fechar configurações", onclick: close }, AV.icon("x")));
+    const close = () => {
+      if (!panel) return;
+      letGo();
+      // A size dragged but never saved goes back to the stored one.
+      AV.display.apply(AV.state.settings);
+      panel.remove();
+      panel = null;
+      release();
+    };
+    const closeButton = (cls) => E("button", { class: "btn btn-ghost btn-icon " + cls, title: "Fechar (Esc)", "aria-label": "Fechar configurações", onclick: close }, AV.icon("x"));
+    panel = E("div", { class: "fixed inset-0 z-40 flex flex-col bg-bg0 pt-[env(safe-area-inset-top)] md:flex-row", role: "dialog", "aria-modal": "true", "aria-label": "Configurações" },
+      E("div", { class: "flex flex-none items-center justify-between border-b border-line bg-bg1 py-1 pl-4 pr-2 md:hidden" },
+        E("div", { class: "text-base font-bold" }, "Configurações"), closeButton("")),
+      E("nav", { class: "flex flex-none gap-1 overflow-x-auto border-b border-line bg-bg1 p-2 md:w-56 md:flex-col md:overflow-y-auto md:border-b-0 md:border-r md:p-3 lg:w-64", role: "tablist", "aria-label": "Seções das configurações", onkeydown: onTabKey },
+        E("div", { class: "hidden px-3 pb-2 pt-3 text-xs font-bold uppercase tracking-wider text-faint md:block", "aria-hidden": "true" }, "Configurações"),
+        TABS.map(([id, label]) => E("button", { class: "tab flex-none whitespace-nowrap", role: "tab", dataset: { tab: id }, onclick: () => open(id) }, label))),
+      E("div", { class: "relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] pt-4 md:p-10 md:pr-16", "data-content": "" }),
+      closeButton("absolute right-4 top-4 max-md:hidden"));
     document.getElementById("overlay-root").append(panel);
-    document.addEventListener("keydown", onKey);
+    release = AV.layer(panel, close);
     render();
+    panel.querySelector('[data-tab="' + current + '"]').focus();
   };
 
   AV.refreshSettings = function () { if (panel) render(); };

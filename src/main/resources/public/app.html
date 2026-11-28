@@ -3,37 +3,41 @@
   <div class="boot-title">Angatu Voice</div>
   <div id="boot-text" class="boot-text">Carregando suas conversas…</div>
   <div class="boot-bar" aria-hidden="true"><i></i></div>
-</div><div id="shell" class="grid h-screen grid-cols-[72px_1fr] grid-rows-[1fr_64px] bg-bg0 text-ink md:grid-cols-[256px_1fr] xl:grid-cols-[256px_1fr_248px]">
-  <aside class="row-span-1 flex min-h-0 flex-col border-r border-line bg-bg1">
-    <div class="flex h-14 items-center gap-3 px-4">
+</div><div id="shell" class="grid h-dvh grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] bg-bg0 pt-[env(safe-area-inset-top)] text-ink md:grid-cols-[224px_minmax(0,1fr)] lg:grid-cols-[256px_minmax(0,1fr)] xl:grid-cols-[256px_minmax(0,1fr)_248px] 2xl:grid-cols-[272px_minmax(0,1fr)_288px]">
+  <aside id="sidebar" class="flex min-h-0 flex-col border-r border-line bg-bg1 max-md:invisible max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 max-md:w-[min(320px,86vw)] max-md:-translate-x-full max-md:pb-[env(safe-area-inset-bottom)] max-md:pl-[env(safe-area-inset-left)] max-md:pt-[env(safe-area-inset-top)] max-md:data-open:visible max-md:data-open:translate-x-0 md:col-start-1 md:row-start-1" aria-label="Menu">
+    <div class="flex h-14 flex-none items-center gap-3 px-4">
       <img src="/assets/icon-64.png" width="28" height="28" alt="" draggable="false">
-      <span class="hidden text-base font-bold tracking-tight md:inline">Angatu Voice</span>
+      <span class="min-w-0 flex-1 truncate text-base font-bold tracking-tight">Angatu Voice</span>
+      <button type="button" class="btn btn-ghost btn-icon -mr-2 md:hidden" data-drawer-close title="Fechar (Esc)" aria-label="Fechar o menu"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
-    <nav id="nav" class="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2" aria-label="Conversas"></nav>
-    <div class="border-t border-line p-2">
-      <button id="btn-open-settings" class="nav-item"><svg class="ic"><use href="#i-settings"/></svg><span class="hidden md:inline">Configurações</span></button>
+    <nav id="nav" class="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 pb-2" aria-label="Conversas"></nav>
+    <div class="flex-none border-t border-line p-2">
+      <button id="btn-open-settings" type="button" class="nav-item"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg><span>Configurações</span></button>
       <a id="brand-link" class="brand-mark mt-2 flex items-center gap-2 rounded-md px-2 pb-1 pt-3 md:px-3" href="https://angatusistemas.com.br" target="_blank" rel="noopener" title="Abrir o site da Angatu Sistemas">
-        <span class="hidden brand-label md:inline">Desenvolvido por</span>
-        <img class="brand-on-dark brand-logo" src="/assets/angatu-sistemas.png" width="76" height="26" alt="Angatu Sistemas" draggable="false">
-        <img class="brand-on-light brand-logo" src="/assets/angatu-sistemas-escuro.png" width="76" height="26" alt="Angatu Sistemas" draggable="false">
+        <span class="brand-label">Desenvolvido por</span>
+        <img class="brand-on-dark brand-logo" src="/assets/angatu-sistemas.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
+        <img class="brand-on-light brand-logo" src="/assets/angatu-sistemas-escuro.png" width="76" height="26" alt="Angatu Sistemas" draggable="false" loading="lazy" decoding="async">
       </a>
     </div>
   </aside>
 
-  <main id="main-col" class="flex min-h-0 min-w-0 flex-col bg-bg0">
+  <main id="main-col" class="flex min-h-0 min-w-0 flex-col bg-bg0 md:col-start-2 md:row-start-1">
     <div id="banners"></div>
-    <header class="flex h-14 flex-none items-center gap-2 border-b border-line px-3 md:gap-3 md:px-5">
-      <div id="chat-title" class="min-w-0 flex-1 truncate text-base font-bold"></div>
-      <div id="chat-tools" class="flex flex-none items-center gap-1 md:gap-2"></div>
+    <header class="flex h-14 flex-none items-center gap-1 border-b border-line px-2 sm:gap-2 sm:px-3 lg:gap-3 lg:px-5 [@media(max-height:480px)]:h-12">
+      <button id="btn-sidebar" type="button" class="btn btn-ghost btn-icon relative flex-none md:hidden" aria-controls="sidebar" aria-expanded="false" title="Conversas" aria-label="Abrir conversas"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg><span id="sidebar-unread" class="absolute right-1.5 top-1.5 hidden h-2.5 w-2.5 rounded-full bg-accent" aria-hidden="true"></span></button>
+      <div id="chat-title" class="flex min-w-0 flex-1 items-center gap-2 text-base font-bold"></div>
+      <div id="chat-tools" class="flex flex-none items-center gap-1 lg:gap-2"></div>
     </header>
-    <section id="call-panel" class="hidden max-h-[55vh] flex-none overflow-y-auto border-b border-line bg-bg1 p-4"></section>
+    <div id="workspace" data-stage="none">
+    <section id="call-panel" class="hidden p-2 sm:p-3" aria-label="Chamada"></section>
+    <div id="stage-divider" class="stage-divider" role="separator" tabindex="0" aria-controls="call-panel" aria-label="Tamanho da transmissão" title="Arraste para redimensionar a transmissão (as setas também funcionam)"></div>
     <div id="chat-pane">
-      <section id="pins-panel" class="pins-panel" aria-label="Mensagens fixadas" hidden></section>
-      <section id="messages" class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-2 pt-3" aria-label="Mensagens">
+      <section id="pins-panel" class="pins-panel [@media(max-height:480px)]:not-[.pins-open]:!hidden" aria-label="Mensagens fixadas" hidden></section>
+      <section id="messages" class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain pb-2 pt-3" aria-label="Mensagens">
         <div id="msg-list" role="log" aria-live="polite" aria-relevant="additions"></div>
       </section>
       <div id="chat-jump" class="jump-bar" role="status" hidden></div>
-      <footer id="composer-area" class="flex-none px-3 pb-2 pt-1 md:px-5">
+      <footer id="composer-area" class="flex-none px-2 pb-2 pt-1 sm:px-3 lg:px-5">
         <div id="emoji-panel" class="emoji-panel card" hidden></div>
         <div id="composer-suggest" class="suggest card" role="listbox" aria-label="Sugestões" hidden></div>
         <div id="composer-box" class="card composer-box">
@@ -41,26 +45,34 @@
           <div id="composer-files" class="composer-files" hidden></div>
           <div id="composer-row" class="flex items-end gap-1 p-1.5">
             <div id="voice-strip" class="voice-strip" aria-live="polite"></div>
-            <button id="btn-attach" class="btn btn-ghost btn-icon" title="Anexar arquivo" aria-label="Anexar arquivo"><svg class="ic"><use href="#i-paperclip"/></svg></button>
+            <button id="btn-attach" type="button" class="btn btn-ghost btn-icon" title="Anexar arquivo" aria-label="Anexar arquivo"><svg class="ic" aria-hidden="true"><use href="#i-paperclip"/></svg></button>
             <textarea id="composer" spellcheck="false" autocorrect="off" class="input min-w-0 flex-1 border-0 bg-transparent" rows="1" maxlength="200000" placeholder="Escreva uma mensagem" aria-label="Mensagem"></textarea>
-            <button id="btn-emoji" class="btn btn-ghost btn-icon" title="Emojis" aria-label="Emojis"><svg class="ic"><use href="#i-smile"/></svg></button>
-            <button id="btn-send" class="btn btn-primary btn-icon" title="Enviar" aria-label="Enviar"><svg class="ic"><use href="#i-send"/></svg></button>
-            <button id="btn-mic" class="btn btn-ghost btn-icon voice-mic-btn" title="Segure para gravar uma mensagem de voz, ou clique para gravar sem segurar" aria-label="Gravar mensagem de voz"><svg class="ic"><use href="#i-mic"/></svg></button>
+            <button id="btn-emoji" type="button" class="btn btn-ghost btn-icon" title="Emojis" aria-label="Emojis"><svg class="ic" aria-hidden="true"><use href="#i-smile"/></svg></button>
+            <button id="btn-send" type="button" class="btn btn-primary btn-icon" title="Enviar" aria-label="Enviar"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
+            <button id="btn-mic" type="button" class="btn btn-ghost btn-icon voice-mic-btn" title="Segure para gravar uma mensagem de voz, ou clique para gravar sem segurar" aria-label="Gravar mensagem de voz"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg></button>
           </div>
         </div>
-        <div class="flex h-5 items-center gap-3 px-1 text-xs text-faint">
+        <div class="flex min-h-5 items-center gap-3 px-1 text-xs text-faint">
           <div id="typing-line" class="typing-line min-w-0 flex-1 truncate" aria-live="polite"></div>
-          <div class="hidden lg:block">Enter envia · Shift + Enter quebra linha · Ctrl + K troca de conversa</div>
+          <div class="hidden lg:block in-[.stage-side]:hidden">Enter envia · Shift + Enter quebra linha · Ctrl + K troca de conversa</div>
         </div>
         <input id="file-input" type="file" multiple hidden>
       </footer>
     </div>
+    </div>
   </main>
 
-  <aside id="members" class="hidden min-h-0 flex-col overflow-y-auto border-l border-line bg-bg1 p-3 xl:flex" aria-label="Participantes"></aside>
+  <aside id="members" class="flex min-h-0 flex-col overflow-y-auto overscroll-contain border-l border-line bg-bg1 p-3 max-xl:invisible max-xl:fixed max-xl:inset-y-0 max-xl:right-0 max-xl:z-30 max-xl:w-[min(320px,86vw)] max-xl:translate-x-full max-xl:pb-[calc(env(safe-area-inset-bottom)+0.75rem)] max-xl:pr-[calc(env(safe-area-inset-right)+0.75rem)] max-xl:pt-[calc(env(safe-area-inset-top)+0.75rem)] max-xl:data-open:visible max-xl:data-open:translate-x-0 xl:col-start-3 xl:row-start-1" aria-label="Participantes">
+    <div class="flex flex-none items-center justify-between gap-2 pl-2 xl:hidden">
+      <h2 class="text-base font-bold">Participantes</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-drawer-close title="Fechar (Esc)" aria-label="Fechar participantes"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="members-list" class="flex flex-col"></div>
+  </aside>
 
-  <div id="bottombar" class="col-span-full flex items-center gap-3 border-t border-line bg-bg1 px-3"></div>
+  <div id="bottombar" class="col-span-full row-start-2 flex min-h-16 min-w-0 items-center gap-2 border-t border-line bg-bg1 px-2 pb-[env(safe-area-inset-bottom)] sm:gap-3 sm:px-3 [@media(max-height:480px)]:min-h-12"></div>
 </div>
+<div id="scrim" class="fixed inset-0 z-20 hidden bg-black/60" aria-hidden="true"></div>
 <div id="incoming" class="incoming-host" aria-live="assertive"></div>
 <div id="toasts" class="toast-host" aria-live="polite"></div>
 <div id="overlay-root"></div>

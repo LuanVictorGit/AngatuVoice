@@ -109,7 +109,18 @@ public final class SettingsService {
         m.put("startMinimized", new Rule("false", BOOL));
         m.put("minimizeToTray", new Rule("false", BOOL));
         m.put("closeToTray", new Rule("true", BOOL));
-        m.put("theme", new Rule("dark", oneOf("dark", "light")));
+        m.put("theme", new Rule("dark", oneOf("dark", "light", "midnight")));
+        m.put("ui.accent", new Rule("amber", oneOf("amber", "coral", "pink", "violet", "blue", "teal", "green")));
+        m.put("ui.fontScale", new Rule("100", range(90, 125)));
+        m.put("ui.density", new Rule("comfortable", oneOf("comfortable", "compact")));
+        m.put("ui.reduceMotion", new Rule("false", BOOL));
+        m.put("ui.performance", new Rule("auto", oneOf("auto", "full", "light")));
+        // Empty follows the performance mode: moving always, or only under the pointer on a light computer.
+        m.put("ui.gifs", new Rule("", oneOf("", "always", "hover", "never")));
+        // The room of a shared screen: where it sits and how much of the conversation column it takes, in percent.
+        m.put("ui.stageLayout", new Rule("auto", oneOf("auto", "side", "stack")));
+        m.put("ui.stageSide", new Rule("62", range(25, 75)));
+        m.put("ui.stageStack", new Rule("50", range(20, 70)));
         m.put("notifications", new Rule("true", BOOL));
         m.put("privacy.preview", new Rule("true", BOOL));
         m.put("update.channel", new Rule("stable", oneOf("stable", "beta")));

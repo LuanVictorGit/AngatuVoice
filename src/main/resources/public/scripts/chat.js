@@ -16,6 +16,11 @@
   const LONG_TEXT = 2000;
   const LONG_LINES = 40;
   const PREVIEW_BYTES = 512 * 1024;
+  // Rows kept in the page for one conversation: older or newer ones leave as pages come in, and return by scrolling.
+  const WINDOW = 250;
+  const LIGHT_WINDOW = 150;
+  const NEAR_ANCHOR = 5;
+  const FLASH_MS = 1600;
 
   const states = new Map();
   const pending = new Map();
@@ -34,10 +39,12 @@
   let atBottom = true;
   let busyOlder = false;
   let busyNewer = false;
-  let menu = null;
   let pinsOpen = false;
   let pinsList = null;
   let pinIndex = 0;
+  /* Rows put back on the page are drawn a little later, with their real heights: until the reader moves, the place
+     asked for is held while the list settles. */
+  let settling = null;
 
   const $ = (id) => document.getElementById(id);
   const me = () => AV.state.me;
@@ -61,6 +68,38 @@
     const byId = new Map(s.msgs.map((m) => [m.id, m]));
     list.forEach((m) => byId.set(m.id, m));
     s.msgs = [...byId.values()].sort((a, b) => a.seq - b.seq);
+  }
+
+  const windowSize = () => (AV.display.light() ? LIGHT_WINDOW : WINDOW);
+
+  /* Cuts the far side of the window; what leaves comes back from the server when the reader scrolls that way. */
+  function trim(s, side) {
+    const excess = s.msgs.length - windowSize();
+    if (excess <= 0) return;
+    if (side === "newer") {
+      s.msgs = s.msgs.slice(0, -excess);
+      s.hasNewer = true;
+    } else {
+      s.msgs = s.msgs.slice(excess);
+      s.hasOlder = true;
+    }
+  }
+
+  /* New messages at the end. Someone reading near the top of a full window keeps their place: the newcomers are left
+     for the next page down instead of pushing out the rows on screen. */
+  function appendLive(c, s, list) {
+    const fresh = list.filter((m) => !s.msgs.some((x) => x.id === m.id)).length;
+    const excess = s.msgs.length + fresh - windowSize();
+    if (excess > 0 && c === chat && !atBottom) {
+      const anchor = captureAnchor();
+      const at = anchor ? s.msgs.findIndex((x) => x.id === anchor.id) : -1;
+      if (at >= 0 && at < excess + NEAR_ANCHOR) {
+        s.hasNewer = true;
+        return;
+      }
+    }
+    merge(s, list);
+    trim(s, "older");
   }
 
   async function page(c, params) {
@@ -131,7 +170,7 @@
     newBelow = 0;
     const draft = drafts.get(c);
     mentionNames = draft ? draft.names : new Map();
-    closeMenu();
+    AV.closeMenu();
     pinsList = null;
     pinIndex = 0;
     renderPins();
@@ -191,7 +230,7 @@
     try {
       const msgs = await page(c, { after: String(lastSeq(s)), limit: "100" });
       if (msgs.length === 100) { await load(c); return; }
-      merge(s, msgs);
+      appendLive(c, s, msgs);
       if (c === chat && msgs.length) render();
     } catch (e) { /* The banner already says the server is unreachable; the page keeps what it has. */ }
   }
@@ -208,6 +247,7 @@
       s.hasOlder = msgs.length === PAGE;
       const anchor = captureAnchor();
       merge(s, msgs);
+      trim(s, "newer");
       render();
       restoreAnchor(anchor);
     } catch (e) {
@@ -227,6 +267,7 @@
       s.hasNewer = msgs.length === PAGE;
       const anchor = captureAnchor();
       merge(s, msgs);
+      trim(s, "older");
       render();
       restoreAnchor(anchor);
     } catch (e) { AV.fail(e); } finally { busyNewer = false; }
@@ -250,6 +291,8 @@
     node.classList.remove("msg-flash");
     void node.offsetWidth;
     node.classList.add("msg-flash");
+    setTimeout(() => node.classList.remove("msg-flash"), FLASH_MS);
+    node.focus({ preventScroll: true });
   }
 
   function jumpToPresent() {
@@ -264,6 +307,7 @@
   const box = () => $("messages");
 
   function scrollBottom() {
+    settling = null;
     const b = box();
     b.scrollTop = b.scrollHeight;
     atBottom = true;
@@ -272,8 +316,12 @@
   const topIn = (node) => node.getBoundingClientRect().top - box().getBoundingClientRect().top + box().scrollTop;
 
   function scrollToNode(node, center) {
+    settling = null;
     const b = box();
-    b.scrollTop = topIn(node) - (center ? (b.clientHeight - node.offsetHeight) / 2 : 24);
+    const to = () => { b.scrollTop = topIn(node) - (center ? (b.clientHeight - node.offsetHeight) / 2 : 24); };
+    to();
+    // Rows that were off screen get their real height only now, which moves the target: aim once more.
+    to();
     onScroll();
   }
 
@@ -286,7 +334,9 @@
     return null;
   }
 
+
   function restoreAnchor(anchor) {
+    settling = anchor;
     if (!anchor) { scrollBottom(); return; }
     const node = box().querySelector('.msg[data-id="' + CSS.escape(anchor.id) + '"]');
     if (node) box().scrollTop = topIn(node) - anchor.offset; else scrollBottom();
@@ -294,6 +344,7 @@
   }
 
   function onScroll() {
+    if (!chat) return;
     const b = box();
     const s = state(chat);
     atBottom = b.scrollHeight - b.scrollTop - b.clientHeight < NEAR_EDGE;
@@ -301,13 +352,12 @@
     if (atBottom && s.hasNewer) loadNewer();
     if (atBottom && !s.hasNewer) { newBelow = 0; markRead(); }
     renderJump();
-    closeMenu();
   }
 
   /* ---- reading ---- */
 
   function markRead() {
-    if (!chat || !document.hasFocus() || !atBottom) return;
+    if (!chat || !AV.display.watching() || !atBottom) return;
     const s = state(chat);
     if (s.hasNewer || !s.msgs.length) return;
     const unread = (AV.state.unread || {})[chat];
@@ -362,10 +412,83 @@
       else pendingOf(chat).forEach((p) => { nodes.push(pendingRow(p, prev)); prev = { from: me().id, ts: p.ts }; });
     }
     const keep = atBottom;
-    reconcile($("msg-list"), nodes);
+    // Whoever is reading further up stays on the same message when rows above come and go.
+    const anchor = keep ? null : captureAnchor();
+    const active = document.activeElement;
+    const focused = active && active.matches("#msg-list .msg[data-id]") ? active.dataset.id : null;
+    AV.place($("msg-list"), nodes);
     if (keep && !s.hasNewer && s.loaded) scrollBottom();
+    else if (anchor) holdAnchor(anchor);
+    // A focused row that was built again, or moved, keeps the keyboard.
+    if (focused && document.activeElement === document.body) {
+      const again = $("msg-list").querySelector('.msg[data-id="' + CSS.escape(focused) + '"]');
+      if (again) again.focus({ preventScroll: true });
+    }
+    markTabStop();
+    forgetOldRows();
     renderJump();
     renderTyping();
+  }
+
+  /* Live events can come in bursts: one drawing per frame is enough, and none while the window is hidden. */
+  const renderSoon = () => AV.frame("conversation", render);
+
+  function holdAnchor(anchor) {
+    const node = box().querySelector('.msg[data-id="' + CSS.escape(anchor.id) + '"]');
+    if (!node) return;
+    const top = topIn(node) - anchor.offset;
+    if (Math.abs(top - box().scrollTop) > 1) box().scrollTop = top;
+  }
+
+  /* A change of the layout around the conversation (the room of a shared screen, its divider) must not move what the
+     reader is looking at: the end stays the end, and further up the same message stays in place. */
+  function keepPosition(change) {
+    const anchor = chat && !atBottom ? captureAnchor() : null;
+    change();
+    if (!chat) return;
+    settling = anchor;
+    if (anchor) holdAnchor(anchor);
+    else if (atBottom) scrollBottom();
+  }
+
+  /* One message at a time is in the Tab order (the focused one, or else the last); the arrows move between them. */
+  let tabStop = null;
+  function markTabStop(next) {
+    const wanted = next || (tabStop && tabStop.isConnected && tabStop.contains(document.activeElement) ? tabStop : [...$("msg-list").querySelectorAll(".msg[data-id]")].pop());
+    if (tabStop && tabStop !== wanted) tabStop.tabIndex = -1;
+    tabStop = wanted || null;
+    if (tabStop) tabStop.tabIndex = 0;
+  }
+
+  function onListKey(e) {
+    const row = e.target;
+    if (!row.matches || !row.matches(".msg[data-id]")) return;
+    const rows = [...$("msg-list").querySelectorAll(".msg[data-id]")];
+    const at = rows.indexOf(row);
+    const to = e.key === "ArrowUp" ? rows[at - 1] : e.key === "ArrowDown" ? rows[at + 1] : e.key === "Home" ? rows[0] : e.key === "End" ? rows[rows.length - 1] : null;
+    if (to) {
+      e.preventDefault();
+      markTabStop(to);
+      to.focus();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const m = state(chat).msgs.find((x) => x.id === row.dataset.id);
+      const r = row.getBoundingClientRect();
+      if (m) openMenu(m, r.left + 64, r.top + Math.min(40, r.height));
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      $("composer").focus();
+    }
+  }
+
+  /* Rows of other conversations are kept for a quick return, up to twice the window: past that the oldest go. */
+  function forgetOldRows() {
+    const limit = windowSize() * 2;
+    if (rowCache.size <= limit) return;
+    for (const [id, entry] of rowCache) {
+      if (rowCache.size <= limit) break;
+      if (!entry.node.isConnected) rowCache.delete(id);
+    }
   }
 
   /* Separators and banners are reused like rows, so that only what changed ever moves in the list. */
@@ -373,18 +496,6 @@
   function fixed(key, build) {
     if (!fixedCache.has(key)) fixedCache.set(key, build());
     return fixedCache.get(key);
-  }
-
-  /* Puts the list in order touching only what differs: rows that stay are never detached, so a playing video keeps
-     playing and assistive technology does not read the whole conversation again. */
-  function reconcile(parent, nodes) {
-    const wanted = new Set(nodes);
-    [...parent.children].forEach((child) => { if (!wanted.has(child)) child.remove(); });
-    let ref = parent.firstChild;
-    for (const node of nodes) {
-      if (node === ref) { ref = ref.nextSibling; continue; }
-      parent.insertBefore(node, ref);
-    }
   }
 
   /* A row is rebuilt only when something it shows changed, so images and videos are not loaded again on every event.
@@ -396,9 +507,14 @@
       JSON.stringify(m.ref || null), m.pinned, editing === m.id, adminOn(), AV.avatarVersion(m.from), nameOf(m.from)].join("|");
     const cached = rowCache.get(m.id);
     let node;
-    if (cached && (cached.key === key || (cached.editing && editing === m.id))) node = cached.node;
-    else {
+    if (cached && (cached.key === key || (cached.editing && editing === m.id))) {
+      node = cached.node;
+      // Reinserted so the order of the map is the order of use.
+      rowCache.delete(m.id);
+      rowCache.set(m.id, cached);
+    } else {
       node = buildRow(m, compact);
+      rowCache.delete(m.id);
       rowCache.set(m.id, { key, node, editing: editing === m.id });
     }
     paintTick(node, m);
@@ -417,8 +533,9 @@
 
   function buildRow(m, compact) {
     const mentioned = (m.mentions || []).includes(me().id) || (m.ref && m.ref.from === me().id && !m.mine);
-    const node = E("div", { class: "msg" + (compact ? " msg-compact" : "") + (mentioned ? " msg-mention" : ""), dataset: { id: m.id }, role: "article",
-      "aria-label": nameOf(m.from) + ", " + full(m.ts), oncontextmenu: (e) => { e.preventDefault(); openMenu(m, e.clientX, e.clientY); } },
+    const node = E("div", { class: "msg" + (compact ? " msg-compact" : "") + (mentioned ? " msg-mention" : ""), dataset: { id: m.id }, role: "article", tabindex: -1,
+      "aria-label": nameOf(m.from) + ", " + full(m.ts), onfocus: (e) => { if (e.target === node) markTabStop(node); },
+      oncontextmenu: (e) => { e.preventDefault(); openMenu(m, e.clientX, e.clientY); } },
     m.replyTo && refBar(m),
     E("div", { class: "msg-row" },
       compact ? E("span", { class: "msg-gutter-time", title: full(m.ts) }, AV.time(m.ts))
@@ -468,9 +585,12 @@
       const src = "/api/files/" + encodeURIComponent(a.id);
       if (a.type.startsWith("image/")) {
         const size = fit(a.width, a.height, 400, 320);
-        return E("button", { class: "att-media", title: a.name, "aria-label": "Abrir imagem " + a.name, onclick: () => lightbox(images, images.indexOf(a)),
-          oncontextmenu: (e) => { e.preventDefault(); e.stopPropagation(); openMenu(m, e.clientX, e.clientY, a, images); } },
-          E("img", { src, alt: a.name, width: size.w, height: size.h, loading: "lazy", draggable: "false" }));
+        const button = E("button", { class: "att-media", title: a.name, "aria-label": "Abrir imagem " + a.name, onclick: () => lightbox(images, images.indexOf(a)),
+          oncontextmenu: (e) => { e.preventDefault(); e.stopPropagation(); openMenu(m, e.clientX, e.clientY, a, images); } });
+        button.append(a.type === "image/gif"
+          ? AV.gif({ src, alt: a.name, width: size.w, height: size.h, hover: button })
+          : E("img", { src, alt: a.name, width: size.w, height: size.h, loading: "lazy", decoding: "async", draggable: "false" }));
+        return button;
       }
       if (a.type.startsWith("video/")) {
         const size = fit(a.width || 640, a.height || 360, 400, 320);
@@ -503,7 +623,7 @@
     const editBtn = m && canEdit(m) ? E("button", { class: "btn btn-ghost btn-sm", title: "Editar o arquivo", "aria-label": "Editar " + a.name, disabled: true, onclick: () => openEditor() }, AV.icon("edit", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Editar")) : null;
     const copy = E("button", { class: "btn btn-ghost btn-sm", title: "Copiar o texto", "aria-label": "Copiar o texto", disabled: true, onclick: () => navigator.clipboard.writeText(text).then(() => AV.toast("Texto copiado.", "ok")) }, AV.icon("copy", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Copiar"));
     const card = E("div", { class: "md-file card" },
-      E("div", { class: "md-file-head" }, AV.icon("file", "ic-sm"), E("div", { class: "min-w-0 flex-1" }, E("div", { class: "truncate font-semibold" }, a.name), E("small", { class: "text-muted" }, AV.bytes(a.size) + (md ? " · Markdown" : " · Texto"))),
+      E("div", { class: "md-file-head" }, AV.icon("file", "ic-sm"), E("div", { class: "min-w-0 flex-1 basis-40" }, E("div", { class: "truncate font-semibold" }, a.name), E("small", { class: "text-muted" }, AV.bytes(a.size) + (md ? " · Markdown" : " · Texto"))),
         readBtn, editBtn, copy, E("button", { class: "btn btn-ghost btn-sm", title: "Salvar em Downloads", "aria-label": "Baixar " + a.name, onclick: () => saveFile(a) }, AV.icon("download", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Baixar"))),
       body, more);
     /* Editing in place: the new text goes up as a new version of the same file, which replaces the old one for everyone. */
@@ -542,14 +662,14 @@
       AV.fill(body, E("div", { class: "text-sm text-muted" }, "Arquivo grande demais para mostrar aqui. Baixe para ler."));
       return card;
     }
-    fetch("/api/files/" + encodeURIComponent(a.id)).then((r) => { if (!r.ok) throw new Error(); return r.text(); }).then((t) => {
+    AV.whenNear(card, () => fetch("/api/files/" + encodeURIComponent(a.id)).then((r) => { if (!r.ok) throw new Error(); return r.text(); }).then((t) => {
       text = t;
       copy.disabled = false;
       if (editBtn) editBtn.disabled = false;
       AV.fill(body, shown(t));
       readBtn.disabled = false;
       requestAnimationFrame(() => { more.hidden = body.scrollHeight <= body.clientHeight + 4; });
-    }).catch(() => AV.fill(body, E("div", { class: "text-sm text-muted" }, "Não foi possível abrir o texto.")));
+    }).catch(() => AV.fill(body, E("div", { class: "text-sm text-muted" }, "Não foi possível abrir o texto."))));
     return card;
   }
 
@@ -557,12 +677,12 @@
   function reader(a, text, md) {
     if (text == null) return;
     const before = !!document.fullscreenElement;
+    let release = null;
     const close = () => {
       overlay.remove();
-      document.removeEventListener("keydown", onKey, true);
+      release();
       if (!before && document.fullscreenElement) document.exitFullscreen().catch(() => {});
     };
-    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
     const copy = E("button", { class: "btn btn-ghost btn-sm", onclick: () => navigator.clipboard.writeText(text).then(() => AV.toast("Texto copiado.", "ok")) }, AV.icon("copy", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Copiar"));
     const words = text.trim() ? text.trim().split(/\s+/).length : 0;
     const overlay = E("div", { class: "reader", role: "dialog", "aria-modal": "true", "aria-label": a.name },
@@ -572,9 +692,9 @@
         copy,
         E("button", { class: "btn btn-ghost btn-sm", onclick: () => saveFile(a) }, AV.icon("download", "ic-sm"), E("span", { class: "hidden sm:inline" }, "Baixar")),
         E("button", { class: "btn btn-ghost btn-icon", title: "Fechar (Esc)", "aria-label": "Fechar", onclick: close }, AV.icon("x"))),
-      E("div", { class: "reader-scroll" }, E("article", { class: "reader-page msg-text selectable" }, md ? AV.md.document(text, fmt) : E("pre", { class: "md-plain" }, text))));
+      E("div", { class: "reader-scroll", tabindex: 0 }, E("article", { class: "reader-page msg-text selectable" }, md ? AV.md.document(text, fmt) : E("pre", { class: "md-plain" }, text))));
     document.getElementById("overlay-root").append(overlay);
-    document.addEventListener("keydown", onKey, true);
+    release = AV.layer(overlay, close);
     overlay.querySelector(".reader-scroll").focus();
     if (!before) document.documentElement.requestFullscreen().catch(() => {});
   }
@@ -600,12 +720,17 @@
       const node = E("div", { class: "embed" },
         em.site && E("div", { class: "embed-site" }, em.site),
         em.title && E("a", { class: "embed-title md-link", href: em.url, onclick: (e) => { e.preventDefault(); AV.openLink(em.url); } }, em.title),
-        em.description && E("div", { class: "embed-desc" }, em.description),
-        em.image && E("img", { class: "embed-img", src: "/api/embeds/" + encodeURIComponent(m.id) + "/" + i, alt: em.title || "", width: size.w, height: size.h, loading: "lazy", draggable: "false",
-          onerror: (e) => e.target.remove() }));
+        em.description && E("div", { class: "embed-desc" }, em.description));
+      if (em.image) node.append(embedImage("/api/embeds/" + encodeURIComponent(m.id) + "/" + i, em, size, node));
       if (/^#[0-9a-fA-F]{6}$/.test(em.color || "")) node.style.borderLeftColor = em.color;
       return node;
     });
+  }
+
+  /* The server only says that there is a picture; a link straight to a GIF is the one that is known to move. */
+  function embedImage(src, em, size, card) {
+    if (/\.gif(?:[?#]|$)/i.test(em.url || "")) return AV.gif({ src, alt: em.title || "", width: size.w, height: size.h, class: "embed-img", hover: card, onerror: (e) => e.target.parentElement.remove() });
+    return E("img", { class: "embed-img", src, alt: em.title || "", width: size.w, height: size.h, loading: "lazy", decoding: "async", draggable: "false", onerror: (e) => e.target.remove() });
   }
 
   function reactionsOf(m) {
@@ -614,7 +739,7 @@
     return E("div", { class: "reactions" }, list.map((r) => {
       const mine = (r.users || []).includes(me().id);
       const who = (r.users || []).slice(0, 12).map(nameOf).join(", ") + (r.count > 12 ? " e mais " + (r.count - 12) : "");
-      return E("button", { class: "react" + (mine ? " on" : ""), "aria-pressed": String(mine), title: who + " reagiu com " + r.emoji,
+      return E("button", { class: "react" + (mine ? " on" : ""), "aria-pressed": String(mine), title: who + " reagiu com " + r.emoji, "aria-label": r.emoji + " " + r.count + ": " + who,
         onclick: () => react(m, r.emoji, !mine) }, E("span", { class: "react-emoji" }, r.emoji), E("span", {}, r.count));
     }), E("button", { class: "react react-add", title: "Adicionar reação", "aria-label": "Adicionar reação", onclick: () => openPicker(m) }, AV.icon("smile", "ic-sm")));
   }
@@ -641,18 +766,15 @@
   function renderJump() {
     const s = chat ? state(chat) : null;
     const bar = $("chat-jump");
-    if (s && s.hasNewer) {
-      AV.fill(bar, E("span", { class: "flex-1" }, "Você está vendo mensagens antigas."), E("button", { class: "btn btn-sm", onclick: jumpToPresent }, "Ir para o presente"));
-      bar.hidden = false;
-    } else if (newBelow > 0 && !atBottom) {
-      AV.fill(bar, E("span", { class: "flex-1" }, newBelow === 1 ? "1 nova mensagem" : newBelow + " novas mensagens"), E("button", { class: "btn btn-sm btn-primary", onclick: jumpToPresent }, AV.icon("arrow-down", "ic-sm"), "Ver agora"));
-      bar.hidden = false;
-    } else if (!atBottom && farFromEnd()) {
-      AV.fill(bar, E("span", { class: "min-w-0 flex-1 truncate" }, "Você está vendo mensagens anteriores."), E("button", { class: "btn btn-sm", onclick: jumpToPresent }, AV.icon("arrow-down", "ic-sm"), "Ir para a mais recente"));
-      bar.hidden = false;
-    } else {
-      bar.hidden = true;
-    }
+    const kind = !s ? "" : newBelow > 0 && !atBottom ? "new:" + newBelow : s.hasNewer ? "old" : !atBottom && farFromEnd() ? "up" : "";
+    if (bar.dataset.kind === kind) return;
+    bar.dataset.kind = kind;
+    bar.hidden = !kind;
+    const say = (sentence, label, primary) => AV.fill(bar, E("span", { class: "min-w-0 flex-1 truncate" }, sentence),
+      E("button", { class: "btn btn-sm" + (primary ? " btn-primary" : ""), onclick: jumpToPresent }, AV.icon("arrow-down", "ic-sm"), label));
+    if (kind === "old") say("Você está vendo mensagens antigas.", "Ir para o presente");
+    else if (kind === "up") say("Você está vendo mensagens anteriores.", "Ir para a mais recente");
+    else if (kind) say(newBelow === 1 ? "1 nova mensagem" : newBelow + " novas mensagens", "Ver agora", true);
   }
 
   /* More than half a screen above the end: worth offering the way back. */
@@ -665,9 +787,9 @@
     const line = $("typing-line");
     const now = Date.now();
     const who = [...((typing.get(chat) || new Map()).entries())].filter(([, t]) => t.until > now).map(([, t]) => t.name);
-    if (!who.length) { line.textContent = ""; return; }
-    const text = who.length === 1 ? who[0] + " está digitando…" : who.length <= 3 ? who.slice(0, -1).join(", ") + " e " + who[who.length - 1] + " estão digitando…" : "Várias pessoas estão digitando…";
-    AV.fill(line, E("span", { class: "typing-dots", "aria-hidden": "true" }, E("i"), E("i"), E("i")), text);
+    const text = !who.length ? "" : who.length === 1 ? who[0] + " está digitando…" : who.length <= 3 ? who.slice(0, -1).join(", ") + " e " + who[who.length - 1] + " estão digitando…" : "Várias pessoas estão digitando…";
+    if (line.textContent === text) return;
+    AV.fill(line, text && E("span", { class: "typing-dots", "aria-hidden": "true" }, E("i"), E("i"), E("i")), text);
   }
 
   /* ---- writing ---- */
@@ -708,13 +830,21 @@
 
   function renderFiles() {
     AV.fill($("composer-files"), files.map((f) => E("div", { class: "file-chip" + (f.status === "error" ? " error" : "") },
-      f.preview ? E("img", { src: f.preview, alt: "", draggable: "false" }) : AV.icon("file", "ic-sm"),
+      f.preview ? filePreview(f) : AV.icon("file", "ic-sm"),
       E("div", { class: "min-w-0 flex-1" }, E("div", { class: "truncate text-sm font-semibold" }, f.name),
         E("small", { class: f.status === "error" ? "text-danger" : "text-muted" }, f.status === "error" ? f.error : f.status === "done" ? AV.bytes(f.size) : f.status === "preparing" ? "Preparando…" : "Enviando " + Math.round(f.progress * 100) + "%"),
         f.status === "uploading" && E("div", { class: "progress mt-1" }, E("i", { style: "width:" + Math.round(f.progress * 100) + "%" }))),
       E("button", { class: "btn btn-ghost btn-icon !h-7 !w-7", title: "Remover anexo", "aria-label": "Remover " + f.name, onclick: () => { dropFile(f); files = files.filter((x) => x !== f); renderComposer(); } }, AV.icon("x", "ic-sm")))));
     $("composer-files").hidden = files.length === 0;
     syncSendButton();
+  }
+
+  function filePreview(f) {
+    if (!f.node) {
+      f.node = f.type === "image/gif" ? AV.gif({ src: f.preview, alt: "", width: 40, height: 40, class: "file-thumb", badge: false })
+        : E("img", { class: "file-thumb", src: f.preview, alt: "", decoding: "async", draggable: "false" });
+    }
+    return f.node;
   }
 
   /* As in phone messengers: an empty composer offers the microphone, anything typed or attached offers send. */
@@ -776,6 +906,7 @@
     c.value = "";
     drafts.delete(chat);
     reply = null;
+    files.forEach(dropFile);
     files = [];
     mentionNames = new Map();
     typingSentAt = 0;
@@ -806,12 +937,16 @@
     }
   }
 
-  function accept(m) {
+  /* `draw` is render for what the person just did, renderSoon for what arrives on its own. */
+  function accept(m, draw = render) {
     const list = pendingOf(m.chat);
     if (m.nonce && list.some((p) => p.nonce === m.nonce)) pending.set(m.chat, list.filter((p) => p.nonce !== m.nonce));
     const s = states.get(m.chat);
-    if (s && s.loaded && !s.hasNewer) merge(s, [m]);
-    if (m.chat === chat) render();
+    if (s && s.loaded) {
+      if (s.msgs.some((x) => x.id === m.id)) merge(s, [m]);
+      else if (!s.hasNewer) appendLive(m.chat, s, [m]);
+    }
+    if (m.chat === chat) draw();
   }
 
   /* The name of a long text's file: suggested from its title or first line, always ending in .md, never with folder characters. */
@@ -1050,6 +1185,7 @@
       const ready = await asStoredImage(file);
       entry.name = ready.name;
       entry.size = ready.size;
+      entry.type = ready.type;
       if (ready.type.startsWith("image/")) entry.preview = URL.createObjectURL(ready);
       if (ready.size > MAX_FILE_BYTES) throw new Error("Passa de 25 MB.");
       entry.status = "uploading";
@@ -1085,25 +1221,21 @@
     });
   }
 
-  /* ---- context menu: the one floating element, kept inside the window ---- */
-
-  function closeMenu() {
-    if (menu) { menu.remove(); menu = null; }
-  }
+  /* ---- message and image menus ---- */
 
   /* The message menu; when it was opened on an image, the image's own actions come first, as in Discord. */
   function openMenu(m, x, y, image, images) {
-    closeMenu();
     const mine = m.from === me().id;
-    const item = (icon, label, run, danger) => E("button", { class: "ctx-item" + (danger ? " danger" : ""), role: "menuitem", onclick: (e) => { closeMenu(); run(e); } }, AV.icon(icon, "ic-sm"), label);
+    const item = AV.menuItem;
     const sep = () => E("div", { class: "ctx-sep", role: "separator" });
     const quick = E("div", { class: "ctx-quick" }, ["👍", "❤️", "😂", "🔥"].map((char) => {
       const mineAlready = (m.reactions || []).some((r) => r.emoji === char && (r.users || []).includes(me().id));
-      return E("button", { class: "emoji-btn" + (mineAlready ? " on" : ""), title: (mineAlready ? "Tirar reação " : "Reagir com ") + char, onclick: () => { closeMenu(); react(m, char, !mineAlready); } }, char);
+      const label = (mineAlready ? "Tirar reação " : "Reagir com ") + char;
+      return E("button", { class: "emoji-btn" + (mineAlready ? " on" : ""), title: label, "aria-label": label, "aria-pressed": String(mineAlready), onclick: () => { AV.closeMenu(); react(m, char, !mineAlready); } }, char);
     }));
-    showMenu(E("div", { class: "ctx-menu card", role: "menu", "aria-label": "Ações da mensagem", onkeydown: (e) => { if (e.key === "Escape") { e.stopPropagation(); closeMenu(); } } },
+    AV.menu("Ações da mensagem", [
       quick,
-      image && [...imageItems(image, images, item), sep()],
+      image && [...imageItems(image, images), sep()],
       item("smile", "Adicionar reação", () => openPicker(m)),
       item("reply", "Responder", () => startReply(m)),
       canEdit(m) && m.text && item("edit", mine ? "Editar mensagem" : "Editar mensagem (administrador)", () => startEdit(m)),
@@ -1114,22 +1246,7 @@
         item("clock", "Silenciar por 10 minutos", () => AV.admin("mute", { id: m.from, minutes: 10 }, nameOf(m.from) + " foi silenciado por 10 minutos.")),
         item("logout", "Expulsar " + nameOf(m.from), () => AV.admin("kick", { id: m.from }, nameOf(m.from) + " foi desconectado.")),
         item("ban", "Banir " + nameOf(m.from), () => AV.banDialog(m.from), true)],
-      (mine || adminOn()) && [sep(), item("trash", "Apagar mensagem", (e) => remove(m, e.shiftKey), true)]), x, y);
-  }
-
-  function showMenu(node, x, y) {
-    menu = node;
-    document.body.append(menu);
-    /* Always fully on screen and above everything: it opens upwards when the space below is short, and scrolls if even
-       the whole height is not enough. The visible height comes from visualViewport when the browser reports it. */
-    const view = window.visualViewport || { width: window.innerWidth, height: window.innerHeight };
-    menu.style.maxHeight = Math.max(120, view.height - 16) + "px";
-    const r = menu.getBoundingClientRect();
-    const top = y + r.height + 8 > view.height ? y - r.height : y;
-    menu.style.left = Math.max(8, Math.min(x, view.width - r.width - 8)) + "px";
-    menu.style.top = Math.max(8, Math.min(top, view.height - r.height - 8)) + "px";
-    const first = menu.querySelector(".ctx-item");
-    if (first) first.focus();
+      (mine || adminOn()) && [sep(), item("trash", "Apagar mensagem", (e) => remove(m, e.shiftKey), true)]], x, y);
   }
 
   /* ---- image viewer ---- */
@@ -1158,19 +1275,12 @@
     }
   }
 
-  function imageItems(a, images, item) {
+  function imageItems(a, images) {
     return [
-      item("copy", "Copiar imagem", () => copyImage(a)),
-      item("download", "Salvar imagem em Downloads", () => saveFile(a)),
-      images && item("maximize", "Abrir imagem", () => lightbox(images, Math.max(0, images.indexOf(a)))),
+      AV.menuItem("copy", "Copiar imagem", () => copyImage(a)),
+      AV.menuItem("download", "Salvar imagem em Downloads", () => saveFile(a)),
+      images && AV.menuItem("maximize", "Abrir imagem", () => lightbox(images, Math.max(0, images.indexOf(a)))),
     ];
-  }
-
-  function imageMenu(a, images, x, y) {
-    closeMenu();
-    const item = (icon, label, run) => E("button", { class: "ctx-item", role: "menuitem", onclick: () => { closeMenu(); run(); } }, AV.icon(icon, "ic-sm"), label);
-    showMenu(E("div", { class: "ctx-menu card", role: "menu", "aria-label": "Ações da imagem", onkeydown: (e) => { if (e.key === "Escape") { e.stopPropagation(); closeMenu(); } } },
-      imageItems(a, images, item)), x, y);
   }
 
   /* Fit on open; the wheel zooms around the cursor, a double click switches between fit and close-up, dragging pans. */
@@ -1182,7 +1292,7 @@
     let y = 0;
     let drag = null;
     const MAX = 8;
-    const img = E("img", { class: "lightbox-img", alt: "", draggable: "false" });
+    const img = E("img", { class: "lightbox-img", alt: "", draggable: "false", decoding: "async" });
     const stage = E("div", { class: "lightbox-stage" }, img);
     const caption = E("div", { class: "min-w-0 flex-1 truncate text-sm" });
     const level = E("span", { class: "lightbox-level", "aria-live": "polite" }, "100%");
@@ -1227,22 +1337,16 @@
     };
     img.addEventListener("load", reset);
     const step = (d) => { index = (index + d + images.length) % images.length; show(); };
+    let release = null;
     const close = () => {
       overlay.remove();
+      release();
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", reset);
     };
     const onKey = (e) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
-      // Tab stays inside the viewer: focus behind it would type into a composer nobody can see.
-      if (e.key === "Tab") {
-        const stops = [...overlay.querySelectorAll("button")];
-        if (!stops.length) return;
-        const at = stops.indexOf(document.activeElement);
-        e.preventDefault();
-        stops[(at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
-        return;
-      }
+      // Escape and Tab belong to the layer; the arrows and zoom keys only while nothing is open over the picture.
+      if (AV.topLayer() !== overlay) return;
       if (e.key === "ArrowRight" && images.length > 1) step(1);
       if (e.key === "ArrowLeft" && images.length > 1) step(-1);
       if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomTo(scale * 1.25, 0, 0, true); }
@@ -1279,7 +1383,7 @@
     const endDrag = () => { drag = null; stage.classList.remove("dragging"); };
     stage.addEventListener("pointerup", endDrag);
     stage.addEventListener("pointercancel", endDrag);
-    stage.addEventListener("contextmenu", (e) => { e.preventDefault(); imageMenu(images[index], null, e.clientX, e.clientY); });
+    stage.addEventListener("contextmenu", (e) => { e.preventDefault(); AV.menu("Ações da imagem", imageItems(images[index]), e.clientX, e.clientY); });
     const tool = (icon, label, run, text) => E("button", { class: "btn btn-ghost " + (text ? "btn-sm" : "btn-icon"), title: label, "aria-label": label, onclick: run }, icon && AV.icon(icon, "ic-sm"), text);
     const overlay = E("div", { class: "lightbox", role: "dialog", "aria-modal": "true", "aria-label": "Imagem",
       onmousedown: (e) => { if (e.target === overlay) close(); } },
@@ -1299,6 +1403,8 @@
     document.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", reset);
     document.getElementById("overlay-root").append(overlay);
+    release = AV.layer(overlay, close);
+    overlay.querySelector('[aria-label="Fechar (Esc)"]').focus();
     show();
   }
 
@@ -1395,10 +1501,10 @@
       const t = typing.get(m.chat);
       if (t && t.delete(m.from)) { AV.renderHeaderSoon(); AV.renderNav(); }
     }
-    if (m.mine) { accept(m); return; }
-    if (s && s.loaded && !s.hasNewer) merge(s, [m]);
+    if (m.mine) { accept(m, renderSoon); return; }
     if (here && !atBottom) newBelow++;
-    const seen = here && atBottom && document.hasFocus() && !(s && s.hasNewer);
+    if (s && s.loaded && !s.hasNewer) appendLive(m.chat, s, [m]);
+    const seen = here && atBottom && AV.display.watching() && !(s && s.hasNewer);
     if (!seen) {
       const u = AV.state.unread[m.chat] || { count: 0, mentions: 0 };
       const mentioned = (m.mentions || []).includes(me().id);
@@ -1406,7 +1512,7 @@
       AV.renderNav();
       AV.sound(mentioned || isDm(m.chat) ? "mention" : "message");
     }
-    if (here) { render(); markRead(); }
+    if (here) { renderSoon(); markRead(); }
   }
 
   function onUpdate(m) {
@@ -1417,7 +1523,7 @@
       if (i >= 0) s.msgs[i] = m;
       s.msgs.forEach((x) => { if (x.replyTo === m.id && x.ref) x.ref = { ...x.ref, text: m.text }; });
     });
-    if (states.has(chat)) render();
+    if (states.has(chat)) renderSoon();
   }
 
   function onTyping({ chat: c, from, name }) {
@@ -1436,7 +1542,7 @@
     AV.on("chat.delete", ({ chat: c, id }) => { dropMessage(c, id); if (c === chat && Array.isArray(pinsList) && pinsList.some((p) => p.id === id)) loadPins(); });
     AV.on("chat.cleared", ({ chat: c }) => { states.delete(c); pending.delete(c); if (c === chat) { render(); load(c); } });
     AV.on("chat.typing", onTyping);
-    AV.on("chat.receipts", ({ chat: c, receipts: list }) => { applyReceipts(c, list); if (c === chat) render(); });
+    AV.on("chat.receipts", ({ chat: c, receipts: list }) => { applyReceipts(c, list); if (c === chat) renderSoon(); });
     AV.on("chat.wiped", () => { states.clear(); pending.clear(); rowCache.clear(); AV.state.unread = {}; AV.renderNav(); if (chat) load(chat); });
     AV.on("chat.read", ({ chat: c }) => { delete AV.state.unread[c]; AV.renderNav(); });
     AV.on("chat.unread", ({ chats }) => { AV.state.unread = chats; AV.renderNav(); });
@@ -1452,8 +1558,19 @@
 
     const c = $("composer");
     box().addEventListener("scroll", onScroll, { passive: true });
+    // Only the reader scrolling closes a menu: focus and re-layout move the list too.
+    box().addEventListener("wheel", AV.closeMenu, { passive: true });
+    $("msg-list").addEventListener("keydown", onListKey);
     /* Images and previews finish loading after the list is drawn: whoever was at the end stays at the end. */
-    new ResizeObserver(() => { if (atBottom && chat && !state(chat).hasNewer) scrollBottom(); }).observe($("msg-list"));
+    const stick = new ResizeObserver(() => {
+      if (!chat) return;
+      if (atBottom && !state(chat).hasNewer) scrollBottom();
+      else if (settling) holdAnchor(settling);
+    });
+    ["wheel", "touchstart", "pointerdown", "keydown"].forEach((type) => box().addEventListener(type, () => { settling = null; }, { passive: true }));
+    stick.observe($("msg-list"));
+    // The box itself shrinks when the composer grows, the keyboard opens or a shared screen takes room.
+    stick.observe(box());
     $("btn-send").addEventListener("click", send);
     $("btn-emoji").addEventListener("click", () => (panel && !panel.target ? closePicker() : openPicker(null)));
     $("btn-attach").addEventListener("click", () => $("file-input").click());
@@ -1477,7 +1594,7 @@
         if (mine) { e.preventDefault(); startEdit(mine); }
         return;
       }
-      if (e.key === "PageUp" || e.key === "PageDown") { e.preventDefault(); box().scrollBy({ top: (e.key === "PageUp" ? -1 : 1) * box().clientHeight * 0.85 }); return; }
+      if (e.key === "PageUp" || e.key === "PageDown") { e.preventDefault(); settling = null; box().scrollBy({ top: (e.key === "PageUp" ? -1 : 1) * box().clientHeight * 0.85 }); return; }
       if (e.key === "Escape") {
         if (panel) { closePicker(); return; }
         if (reply) { cancelReply(); return; }
@@ -1489,8 +1606,6 @@
     area.addEventListener("dragover", (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); area.classList.add("dropping"); } });
     area.addEventListener("dragleave", (e) => { if (!area.contains(e.relatedTarget)) area.classList.remove("dropping"); });
     area.addEventListener("drop", (e) => { area.classList.remove("dropping"); if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files); } });
-    document.addEventListener("mousedown", (e) => { if (menu && !menu.contains(e.target)) closeMenu(); });
-    window.addEventListener("resize", closeMenu);
     window.addEventListener("focus", markRead);
   }
 
@@ -1503,6 +1618,9 @@
     togglePins,
     pinsOpen: () => pinsOpen,
     placeholder: (text) => { if (!(me().mutedUntil > Date.now())) $("composer").placeholder = text; },
+    keepPosition,
+    // After a change of type size or density.
+    refit: () => { autosize(); if (atBottom && chat) scrollBottom(); },
     reset: (c) => { states.delete(c); pending.delete(c); },
   };
 })();

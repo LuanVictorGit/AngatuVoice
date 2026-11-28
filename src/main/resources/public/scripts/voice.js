@@ -12,6 +12,7 @@
   const LIVE_BARS = 48;
   const SPEEDS = [1, 1.5, 2];
   const NAME = "Mensagem de voz";
+  const KEPT_SOUNDS = 30;
 
   const clock = (ms) => {
     const s = Math.max(0, Math.round(ms / 1000));
@@ -215,10 +216,13 @@
     return out.map((v) => Math.max(0.08, v / max));
   }
 
-  /* Fetched once per page: the blob URL makes seeking work, and the decoded audio gives the waveform and true length. */
-  function load(a) {
-    if (!decoded.has(a.id)) {
-      decoded.set(a.id, fetch("/api/files/" + encodeURIComponent(a.id)).then((r) => {
+  /* Fetched once while it is kept: the blob URL makes seeking work, and the decoded audio gives the waveform and true
+     length. Past the limit, the oldest sound that no player on the page uses is released. */
+  function load(a, player) {
+    let entry = decoded.get(a.id);
+    if (!entry) {
+      entry = { players: new Set(), audio: null, ready: null };
+      entry.ready = fetch("/api/files/" + encodeURIComponent(a.id)).then((r) => {
         if (!r.ok) throw new Error("Áudio indisponível.");
         return r.arrayBuffer();
       }).then(async (buf) => {
@@ -231,9 +235,26 @@
           duration = audio.duration;
         } catch (e) { /* An unusual format still plays; it just has no waveform. */ }
         return { url, peaks, duration };
-      }).catch((e) => { decoded.delete(a.id); throw e; }));
+      }).catch((e) => { decoded.delete(a.id); throw e; });
     }
-    return decoded.get(a.id);
+    // Players of rows that left the page are forgotten, unless they are still sounding.
+    entry.players.forEach((p) => { if (!p.node.isConnected && !p.busy()) entry.players.delete(p); });
+    entry.players.add(player);
+    // Moved to the end: the first entry is the one used longest ago.
+    decoded.delete(a.id);
+    decoded.set(a.id, entry);
+    release();
+    return entry.ready;
+  }
+
+  function release() {
+    if (decoded.size <= KEPT_SOUNDS) return;
+    for (const [id, entry] of decoded) {
+      if (decoded.size <= KEPT_SOUNDS) break;
+      if ([...entry.players].some((p) => p.node.isConnected || p.busy())) continue;
+      decoded.delete(id);
+      entry.ready.then((got) => URL.revokeObjectURL(got.url)).catch(() => {});
+    }
   }
 
   function player(a, from) {
@@ -261,7 +282,10 @@
     const loop = () => { paint(); if (audio && !audio.paused) frame = requestAnimationFrame(loop); };
     const setIcon = (on) => { AV.fill(playBtn, AV.icon(on ? "pause" : "play")); playBtn.setAttribute("aria-label", on ? "Pausar" : "Reproduzir"); };
 
-    const ready = () => load(a).then((got) => {
+    const self = { node: null, busy: () => !!audio && !audio.paused };
+    const ready = () => load(a, self).then((got) => {
+      // Loaded again after having been released: the old element points at an address that no longer exists.
+      if (info && info !== got) audio = null;
       info = got;
       if (got.peaks) got.peaks.forEach((v, i) => { bars[i].style.height = Math.round(v * 100) + "%"; });
       wave.setAttribute("aria-valuemax", String(Math.round(got.duration)));
@@ -314,12 +338,13 @@
       paint();
     });
 
-    ready().catch(() => { time.textContent = "—"; });
-    return E("div", { class: "voice card" },
+    self.node = E("div", { class: "voice card" },
       voice && from ? E("div", { class: "voice-face" }, AV.avatar(from.id, from.name, "avatar-sm"), E("span", { class: "voice-mic" }, AV.icon("mic", "ic-sm"))) : null,
       playBtn,
       E("div", { class: "voice-main" }, wave, E("div", { class: "voice-meta" }, time, !voice && E("span", { class: "truncate" }, a.name))),
       speedBtn);
+    AV.whenNear(self.node, () => ready().catch(() => { time.textContent = "—"; }));
+    return self.node;
   }
 
   AV.voice = { bind, player, recording: () => !!rec, paused, finish };

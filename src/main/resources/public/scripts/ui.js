@@ -66,6 +66,81 @@ AV.fill = function (node, ...children) {
   return node;
 };
 
+/* ---- redrawing only what changed ---- */
+
+/* Puts the children of a node in order, touching only what differs: nodes that stay are never detached, so a playing
+   video keeps playing and assistive technology does not read the whole list again. */
+AV.place = function (parent, nodes) {
+  const wanted = new Set(nodes);
+  [...parent.childNodes].forEach((child) => { if (!wanted.has(child)) child.remove(); });
+  let ref = parent.firstChild;
+  for (const node of nodes) {
+    if (node === ref) { ref = ref.nextSibling; continue; }
+    parent.insertBefore(node, ref);
+  }
+};
+
+/* A list with one node per key, built again only when its signature changes. Items are [key, signature, build]; falsy
+   items are skipped. The focus follows a rebuilt node, so the keyboard does not lose its place. */
+AV.keyed = function (parent) {
+  let cache = new Map();
+  return function (items) {
+    const active = document.activeElement;
+    let focused = null;
+    if (active && parent.contains(active)) cache.forEach((entry, key) => { if (entry.node.contains(active)) focused = { key, entry }; });
+    const next = new Map();
+    const nodes = items.filter(Boolean).map(([key, signature, build]) => {
+      const had = cache.get(key);
+      const entry = had && had.signature === signature ? had : { signature, node: build() };
+      next.set(key, entry);
+      return entry.node;
+    });
+    cache = next;
+    AV.place(parent, nodes);
+    if (!focused || document.activeElement === active) return;
+    const now = next.get(focused.key);
+    if (!now) return;
+    const index = [...focused.entry.node.querySelectorAll("button, input")].indexOf(active);
+    const target = now === focused.entry ? active : index >= 0 ? now.node.querySelectorAll("button, input")[index] : now.node;
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+  };
+};
+
+/* Redraws asked for several times in the same frame happen once. A hidden window gets no frames, so it draws nothing
+   until it is shown again; whatever must happen while hidden (sounds, calls) is never put here. */
+(function () {
+  const queued = new Map();
+  let frame = 0;
+  AV.frame = function (key, fn) {
+    queued.set(key, fn);
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      // Hidden in the tray, frames may keep coming: the jobs wait for the call that shows the window again.
+      if (AV.display.hidden()) return;
+      const jobs = [...queued.values()];
+      queued.clear();
+      jobs.forEach((job) => { try { job(); } catch (e) { console.error("redraw failed", e); } });
+    });
+  };
+})();
+
+/* Runs once, when the node comes near the screen: attachments are only fetched when someone is about to see them. */
+(function () {
+  const waiting = new WeakMap();
+  const near = new IntersectionObserver((entries) => entries.forEach((entry) => {
+    if (!entry.isIntersecting) return;
+    const run = waiting.get(entry.target);
+    near.unobserve(entry.target);
+    waiting.delete(entry.target);
+    if (run) run();
+  }), { rootMargin: "300px" });
+  AV.whenNear = function (node, run) {
+    waiting.set(node, run);
+    near.observe(node);
+  };
+})();
+
 AV.icon = function (name, extra) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", "ic" + (extra ? " " + extra : ""));
@@ -99,8 +174,8 @@ AV.avatar = function (id, name, size, online) {
   const version = AV.avatarVersion(id);
   const src = version ? "/api/avatar/" + id + "?v=" + version : "/assets/avatars/avatar-" + AV.avatarIndex(id) + ".svg";
   const node = AV.el("div", { class: "avatar " + (size || ""), "aria-hidden": "true", title: name || "" },
-    AV.el("img", { src, alt: "", draggable: "false", class: "avatar-img" }));
-  if (online !== undefined) node.append(AV.el("span", { class: "presence" + (online ? " on" : "") + ("") }));
+    AV.el("img", { src, alt: "", draggable: "false", class: "avatar-img", loading: "lazy", decoding: "async" }));
+  if (online !== undefined) node.append(AV.el("span", { class: "presence" + (online ? " on" : "") }));
   return node;
 };
 
@@ -138,43 +213,137 @@ AV.fail = function (error) {
   AV.toast(error && error.message ? error.message : "Algo deu errado.", "error");
 };
 
+/* ---- layers: dialogs, menus, drawers and full-screen views ---- */
+
+/* Everything that opens over the page registers here. Escape closes only the top one, Tab stays inside it, and closing
+   it gives the focus back to whatever opened it. The returned function releases the layer. */
+(function () {
+  const layers = [];
+  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  AV.layer = function (node, close) {
+    const entry = { node, close, from: document.activeElement };
+    layers.push(entry);
+    return function release() {
+      const at = layers.indexOf(entry);
+      if (at < 0) return;
+      layers.splice(at, 1);
+      const active = document.activeElement;
+      const lost = !active || active === document.body || node.contains(active);
+      if (lost && entry.from && entry.from !== document.body && entry.from.isConnected) entry.from.focus({ preventScroll: true });
+    };
+  };
+  AV.topLayer = () => (layers.length ? layers[layers.length - 1].node : null);
+
+  window.addEventListener("keydown", (e) => {
+    const top = layers[layers.length - 1];
+    if (!top || e.defaultPrevented) return;
+    if (e.key === "Escape") { e.preventDefault(); top.close(); return; }
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    // A call ringing over the layer can still be answered with the keyboard.
+    const stops = [top.node, document.getElementById("incoming")].flatMap((zone) => [...zone.querySelectorAll(FOCUSABLE)]).filter(reachable);
+    if (!stops.length) return;
+    const at = stops.indexOf(document.activeElement);
+    const next = at < 0 ? (e.shiftKey ? stops.length - 1 : 0) : (at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length;
+    stops[next].focus();
+  });
+
+  /* What the browser itself would stop at: shown, in the tab order, and only the chosen one of a group of radios. */
+  function reachable(node) {
+    if (node.tabIndex < 0 || !node.getClientRects().length || getComputedStyle(node).visibility === "hidden") return false;
+    if (node.type !== "radio" || node.checked) return true;
+    const group = node.closest('[role="radiogroup"]');
+    return !group || !group.querySelector("input:checked");
+  }
+})();
+
 AV.modal = function (title, build, actions, onClose) {
   const root = document.getElementById("overlay-root");
+  let release = null;
   const close = () => {
     if (!overlay.isConnected) return;
     overlay.remove();
-    document.removeEventListener("keydown", onKey);
+    release();
     if (onClose) onClose();
   };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
-  const body = AV.el("div", { class: "mt-4" });
+  const body = AV.el("div", { class: "modal-body mt-4" });
   build(body, close);
-  const footer = AV.el("div", { class: "mt-5 flex justify-end gap-2" },
+  const footer = AV.el("div", { class: "mt-5 flex flex-wrap justify-end gap-2" },
     (actions || []).map((a) => AV.el("button", {
       class: "btn " + (a.primary ? "btn-primary" : a.danger ? "btn-danger" : ""),
       onclick: () => a.run(close, body),
     }, a.label)));
-  const overlay = AV.el("div", { class: "overlay", onmousedown: (e) => { if (e.target === overlay) close(); } },
-    AV.el("div", { class: "modal card" + (body.dataset.wide ? " modal-wide" : ""), role: "dialog", "aria-modal": "true", "aria-label": title },
-      AV.el("div", { class: "flex items-center justify-between" },
-        AV.el("h2", { class: "text-lg font-bold" }, title),
-        AV.el("button", { class: "btn btn-ghost btn-icon", "aria-label": "Fechar", onclick: close }, AV.icon("x"))),
-      body, footer));
-  document.addEventListener("keydown", onKey);
+  // On a phone the dialog takes the whole screen, with its buttons within reach of the thumb.
+  const size = "max-md:h-dvh max-md:max-h-dvh max-md:w-screen max-md:rounded-none max-md:border-0 max-md:pt-[calc(env(safe-area-inset-top)+16px)] max-md:pb-[calc(env(safe-area-inset-bottom)+16px)]";
+  const dialog = AV.el("div", { class: "modal card " + size + (body.dataset.wide ? " modal-wide" : ""), role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: -1 },
+    AV.el("div", { class: "flex flex-none items-center justify-between gap-3" },
+      AV.el("h2", { class: "min-w-0 text-lg font-bold" }, title),
+      AV.el("button", { class: "btn btn-ghost btn-icon", title: "Fechar (Esc)", "aria-label": "Fechar", onclick: close }, AV.icon("x"))),
+    body, footer);
+  const overlay = AV.el("div", { class: "overlay", onmousedown: (e) => { if (e.target === overlay) close(); } }, dialog);
   root.append(overlay);
-  const first = overlay.querySelector("input, textarea, select, button.btn-primary");
-  if (first) first.focus();
+  release = AV.layer(overlay, close);
+  // The focus goes to what the person will most likely do; a dialog with nothing to fill in focuses itself.
+  const field = [...body.querySelectorAll("input, textarea, select")].find((n) => !n.hidden && n.type !== "hidden");
+  (field || footer.querySelector(".btn-primary") || footer.querySelector("button") || dialog).focus();
   return close;
 };
 
+/* Resolves true only through the confirming button; closing it any other way is a "no". */
 AV.confirm = function (title, text, label, danger) {
   return new Promise((resolve) => {
-    AV.modal(title, (body) => body.append(AV.el("p", { class: "text-muted" }, text)), [
-      { label: "Cancelar", run: (close) => { close(); resolve(false); } },
-      { label, primary: !danger, danger: !!danger, run: (close) => { close(); resolve(true); } },
-    ]);
+    let answer = false;
+    AV.modal(title, (body) => body.append(AV.el("p", { class: "whitespace-pre-wrap break-words text-muted" }, text)), [
+      { label: "Cancelar", run: (close) => close() },
+      { label, primary: !danger, danger: !!danger, run: (close) => { answer = true; close(); } },
+    ], () => resolve(answer));
   });
 };
+
+/* ---- the one floating menu ---- */
+
+(function () {
+  let open = null;
+
+  AV.closeMenu = function () {
+    if (!open) return;
+    const { node, release } = open;
+    open = null;
+    node.remove();
+    release();
+  };
+
+  /* Shows a menu at a point, always fully on screen: it opens upwards when the space below is short, and scrolls if even
+     the whole height is not enough. Arrows move between its items. */
+  AV.menu = function (label, children, x, y) {
+    AV.closeMenu();
+    const node = AV.el("div", { class: "ctx-menu card", role: "menu", "aria-label": label }, children);
+    node.addEventListener("keydown", (e) => {
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      const items = [...node.querySelectorAll("button:not([disabled])")];
+      const at = items.indexOf(document.activeElement);
+      const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      if (items[next]) items[next].focus();
+    });
+    document.body.append(node);
+    open = { node, release: AV.layer(node, AV.closeMenu) };
+    const view = window.visualViewport || { width: window.innerWidth, height: window.innerHeight };
+    node.style.maxHeight = Math.max(120, view.height - 16) + "px";
+    const r = node.getBoundingClientRect();
+    const top = y + r.height + 8 > view.height ? y - r.height : y;
+    node.style.left = Math.max(8, Math.min(x, view.width - r.width - 8)) + "px";
+    node.style.top = Math.max(8, Math.min(top, view.height - r.height - 8)) + "px";
+    const first = node.querySelector(".ctx-item") || node.querySelector("button");
+    if (first) first.focus();
+  };
+
+  AV.menuItem = (icon, label, run, danger) => AV.el("button", { class: "ctx-item" + (danger ? " danger" : ""), role: "menuitem", onclick: (e) => { AV.closeMenu(); run(e); } }, AV.icon(icon, "ic-sm"), label);
+
+  document.addEventListener("pointerdown", (e) => { if (open && !open.node.contains(e.target)) AV.closeMenu(); }, true);
+  window.addEventListener("resize", AV.closeMenu);
+})();
 
 AV.time = function (ts) {
   return new Date(ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
@@ -422,7 +591,6 @@ AV.sound = (function () {
   AV.brandMark = (classes) => AV.el("a", { class: "brand-mark " + classes, href: "https://angatusistemas.com.br", target: "_blank", rel: "noopener",
     title: "Abrir o site da Angatu Sistemas", onclick: AV.openBrandSite },
     AV.el("span", { class: "brand-label" }, "Desenvolvido por"),
-    AV.el("img", { class: "brand-on-dark brand-logo", src: "/assets/angatu-sistemas.png", width: 76, height: 26, alt: "Angatu Sistemas", draggable: "false" }),
-    AV.el("img", { class: "brand-on-light brand-logo", src: "/assets/angatu-sistemas-escuro.png", width: 76, height: 26, alt: "Angatu Sistemas", draggable: "false" }));
-
+    AV.el("img", { class: "brand-on-dark brand-logo", src: "/assets/angatu-sistemas.png", width: 76, height: 26, alt: "Angatu Sistemas", draggable: "false", loading: "lazy", decoding: "async" }),
+    AV.el("img", { class: "brand-on-light brand-logo", src: "/assets/angatu-sistemas-escuro.png", width: 76, height: 26, alt: "Angatu Sistemas", draggable: "false", loading: "lazy", decoding: "async" }));
 })();
