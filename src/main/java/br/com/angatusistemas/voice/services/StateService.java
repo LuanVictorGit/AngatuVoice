@@ -27,7 +27,7 @@ public final class StateService {
         // Left out entirely with an older server, which is how the interface knows to hide what it cannot do.
         boolean modern = ServerInfo.modern();
         return new State(new Me(me.id(), me.name(), AvatarService.version(AvatarService.own().orElse(null)), ChatService.admin(),
-                ChatService.mutedUntil()), net(), Version.current().toString(), groups, peers, unread, CallService.snapshot(), SettingsService.all(), UpdateService.status(),
+                ChatService.mutedUntil(), IdleService.away()), net(), Version.current().toString(), groups, peers, unread, CallService.snapshot(), SettingsService.all(), UpdateService.status(),
                 AutostartService.available(), DisplayService.monitors(), CallService.ringing(), modern ? SpaceDirectory.views() : null,
                 modern ? ServerInfo.profile() : null, modern ? ServerInfo.settings() : null, ChatService.recent());
     }
@@ -37,7 +37,7 @@ public final class StateService {
         return new Net(PeerNetwork.connected(), PeerNetwork.streamUrl(), turn == null ? null : GsonAPI.get().fromJson(turn, Turn.class));
     }
 
-    public record Me(String id, String name, String avatar, ChatService.Admin admin, long mutedUntil) {
+    public record Me(String id, String name, String avatar, ChatService.Admin admin, long mutedUntil, boolean away) {
     }
 
     public record Net(boolean connected, String streamUrl, Turn turn) {

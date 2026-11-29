@@ -374,6 +374,7 @@ public final class NetHub {
                 ProfileService.rename(session.id, session.name);
                 announceChange(session);
             }
+            case "away" -> setAway(session, Fields.flag(frame, "on"));
             case "ping" -> {
                 JsonObject pong = new JsonObject();
                 pong.addProperty("t", "pong");
@@ -633,6 +634,49 @@ public final class NetHub {
         }
     }
 
+    /* Someone online whose computers have all gone unused shows as away. The change counts against the same budget as a
+       message, since every one of them is announced to everybody. */
+    private static void setAway(Session session, boolean away) {
+        if (session.away == away || !WRITES.take(session.id)) {
+            return;
+        }
+        ReentrantLock turn = presenceTurn(session.id);
+        turn.lock();
+        try {
+            boolean before = away(session.id);
+            session.away = away;
+            announceAway(session.id, before);
+        } finally {
+            turn.unlock();
+        }
+    }
+
+    // With the person's turn held: the others hear of it only when how the person seems actually changed.
+    private static void announceAway(String person, boolean before) {
+        Session latest = latest(person);
+        if (latest != null && before != away(person) && "online".equals(latest.look.status())) {
+            announceChange(latest);
+        }
+    }
+
+    static boolean away(String person) {
+        boolean any = false;
+        for (Session session : sessionsOf(person)) {
+            if (session.open()) {
+                if (!session.away) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // What others are told: the chosen status, except that someone online and away from every computer seems idle.
+    static String shownStatus(String person, String chosen) {
+        return "online".equals(chosen) && away(person) ? "idle" : chosen;
+    }
+
     private static void leave(Session session) {
         boolean[] last = new boolean[1];
         PEOPLE.computeIfPresent(session.id, (key, list) -> {
@@ -644,9 +688,20 @@ public final class NetHub {
             last[0] = next.isEmpty();
             return next.isEmpty() ? null : List.copyOf(next);
         });
-        if (last[0] && !session.invisible()) {
-            ProfileService.depart(session.id);
-            everyoneBut(session.id, offline(session.id));
+        if (last[0]) {
+            if (!session.invisible()) {
+                ProfileService.depart(session.id);
+                everyoneBut(session.id, offline(session.id));
+            }
+            return;
+        }
+        // The computer that left may have been the one in use: what stays decides whether the person seems away.
+        ReentrantLock turn = presenceTurn(session.id);
+        turn.lock();
+        try {
+            announceAway(session.id, false);
+        } finally {
+            turn.unlock();
         }
     }
 
@@ -796,7 +851,7 @@ public final class NetHub {
             person.spaces.stream().filter(viewer.spaces::contains).forEach(spaces::add);
             peer.add("spaces", spaces);
             Session.Look look = person.look;
-            peer.addProperty("status", look.status());
+            peer.addProperty("status", shownStatus(person.id, look.status()));
             peer.addProperty("statusText", look.statusText());
             peer.addProperty("accent", look.accent());
             peer.addProperty("avatar", look.avatar());

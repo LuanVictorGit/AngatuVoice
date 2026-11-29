@@ -7,6 +7,34 @@ Todas as mudanças relevantes do Angatu Voice ficam aqui, da mais nova para a ma
 
 O texto de cada seção vira as notas da versão no GitHub e na tela de Atualizações do aplicativo, então ele é escrito para quem usa o app.
 
+## [2.5.0] - 2026-11-29
+
+### Adicionado
+- Status "ausente" automático depois de 10 minutos sem usar o computador (ajustável nas configurações, em Aplicativo).
+- Servidores com canais de texto e de voz, categorias, cargos e permissões, convites e moderação (silenciar, expulsar e banir).
+- Perfil com foto e banner animados (GIF), recado, cor e status: online, ausente, não perturbe e invisível.
+- Webcam nas chamadas e nos canais de voz, desligada por padrão, com prévia e escolha da câmera.
+- Busca nas conversas, encaminhar mensagens, denunciar e silenciar uma conversa ou um servidor.
+- Painel do administrador com números do servidor, pessoas, servidores, denúncias, configurações e registro das ações.
+- Som escolhido para cada aviso, com volume, opção de desligar e envio do seu próprio arquivo.
+- Aba Aparência: três temas, cor de destaque, tamanho da letra, densidade e modo leve para computadores mais fracos.
+
+### Alterado
+- O compartilhamento de tela fica em uma área própria, acima ou ao lado da conversa, que dá para redimensionar, minimizar ou abrir em janela separada. O chat continua livre.
+- Interface refeita para janelas pequenas e telas grandes.
+- Todos os sons foram refeitos (a música de chamada continua a mesma) e vêm mais altos.
+- Conversas ordenadas pela última mensagem, com uma prévia.
+- O aplicativo usa menos processador e memória, principalmente com muitas mensagens.
+
+### Removido
+- Painel de sons do Shift direito. Os arquivos que você tinha enviado continuam no computador.
+
+### Corrigido
+- Quem entrava em um grupo por convite não via os membros que já estavam nele, e a chamada do grupo não conectava.
+- Sair de uma chamada no meio da conexão travava as chamadas seguintes até reabrir o aplicativo.
+- Uma entrada recusada em uma chamada deixava o microfone ligado.
+- Anexos com certos nomes de arquivo eram recusados.
+
 ## [2.4.0] - 2026-11-19
 
 ### Adicionado

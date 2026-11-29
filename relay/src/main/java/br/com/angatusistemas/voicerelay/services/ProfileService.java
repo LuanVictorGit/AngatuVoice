@@ -125,7 +125,9 @@ public final class ProfileService {
         view.addProperty("bio", profile.getBio());
         view.addProperty("statusText", profile.getStatusText());
         boolean shown = own || !profile.hidden() && NetHub.visible(profile.getId());
-        view.addProperty("status", shown ? profile.getStatus() : Profile.OFFLINE);
+        // The owner sees what they chose; the others see "idle" while every computer of theirs is unused.
+        String status = own ? profile.getStatus() : NetHub.shownStatus(profile.getId(), profile.getStatus());
+        view.addProperty("status", shown ? status : Profile.OFFLINE);
         view.addProperty("accent", profile.getAccent());
         view.addProperty("avatar", profile.getAvatar());
         view.addProperty("banner", profile.getBanner());

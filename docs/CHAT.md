@@ -15,6 +15,9 @@ a mensagem "enviando" (identificada pelo `nonce`) até a confirmação chegar.
 
 ## Conexão
 
+- `{t:"away", on}`: o app avisa que o computador ficou sem uso (ou voltou). Com todos os aparelhos de uma
+  pessoa sem uso e status `online`, os outros a veem como `idle`; status escolhido (`dnd`, `idle`,
+  `invisible`) não muda. Servidor antigo ignora.
 - `hello` ganha `proto: 2` e `device` (16 hex, aleatório por instalação, fixo).
 - Mesmo `id` com o mesmo `device` substitui a sessão anterior (4409). Com `device` diferente, as
   duas sessões convivem (**vários dispositivos**): eventos de chat vão para todas; quadros `route`

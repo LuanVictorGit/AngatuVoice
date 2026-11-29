@@ -75,6 +75,37 @@ class NetTest {
     }
 
     @Test
+    void someoneSeemsAwayOnlyWhileEveryComputerOfTheirsIsUnused() throws Exception {
+        TestClient watcher = TestClient.modern("Cid", "[]").ready();
+        TestClient desk = TestClient.modern("Eva", "[]").ready();
+        watcher.next("online");
+
+        desk.send("{\"t\":\"away\",\"on\":true}");
+        assertEquals("idle", status(watcher, desk.id), "the only computer went unused");
+        assertEquals("online", desk.ok("profile.get", "\"id\":\"" + desk.id + "\"").getAsJsonObject("profile").get("status").getAsString(),
+                "the choice itself is untouched");
+        assertEquals("idle", watcher.ok("profile.get", "\"id\":\"" + desk.id + "\"").getAsJsonObject("profile").get("status").getAsString());
+
+        TestClient laptop = desk.secondDevice().connect("Eva", "[]", true, true).ready();
+        assertEquals("online", status(watcher, desk.id), "a computer in use is enough");
+        laptop.send("{\"t\":\"bye\"}");
+        assertEquals("idle", status(watcher, desk.id), "the computer in use left");
+
+        desk.send("{\"t\":\"away\",\"on\":false}");
+        assertEquals("online", status(watcher, desk.id));
+
+        desk.ok("profile.set", "\"status\":\"dnd\"");
+        assertEquals("dnd", status(watcher, desk.id));
+        desk.send("{\"t\":\"away\",\"on\":true}");
+        assertFalse(watcher.received("peer", 500), "a chosen status is never replaced");
+    }
+
+    private static String status(TestClient watcher, String person) throws InterruptedException {
+        return watcher.await("peer", frame -> person.equals(frame.getAsJsonObject("peer").get("id").getAsString()))
+                .getAsJsonObject("peer").get("status").getAsString();
+    }
+
+    @Test
     void framesGoOnlyToWhoTheyAreForAndCarryTheRealSender() throws Exception {
         TestClient a = TestClient.legacy("Ana", "[]").ready();
         TestClient b = TestClient.legacy("Bia", "[]").ready();

@@ -1555,6 +1555,7 @@
     });
     AV.on("call.removed", onCallRemoved);
     AV.on("profile.update", (profile) => { AV.people.update(profile); syncRingtone(); AV.repaint(); });
+    AV.on("presence.away", (d) => { AV.state.me.away = d.away; AV.repaint(); });
     AV.on("server.settings", (server) => { AV.state.server = server; redraw("banners"); });
     AV.spaces.wire();
     AV.on("call.missed", ({ name }) => { AV.sound("missed"); AV.toast("Chamada perdida de " + name + "."); });

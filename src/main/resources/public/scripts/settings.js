@@ -469,6 +469,8 @@
     body.append(
       photoRow(),
       row("Seu nome", "É como os outros participantes veem você.", name),
+      select("presence.idleMinutes", "Ficar ausente automaticamente", "Sem usar o teclado e o mouse por esse tempo, você aparece como ausente, e volta ao normal assim que usar de novo. Em chamada, nada muda.",
+        [["0", "Nunca"], ["5", "Depois de 5 minutos"], ["10", "Depois de 10 minutos"], ["15", "Depois de 15 minutos"], ["30", "Depois de 30 minutos"]]),
       toggle("autostart", "Iniciar com o Windows", AV.state.autostartAvailable ? "O aplicativo abre com a janela principal e já se conecta à rede quando você entra no Windows." : "Disponível apenas na versão instalada.", !AV.state.autostartAvailable),
       toggle("startMinimized", "Iniciar escondido na bandeja", "Abre sem mostrar a janela, mas já conectado e recebendo chamadas."),
       toggle("minimizeToTray", "Minimizar para a bandeja", "Ao minimizar, a janela sai também da barra de tarefas e fica só na bandeja."),

@@ -136,6 +136,7 @@ public final class SettingsService {
         m.put("notify.chats", new Rule("{}", NotifyRules::valid));
         // Read by the page alone, which is what plays the sound of a message.
         m.put("notify.sounds", new Rule("true", BOOL));
+        m.put("presence.idleMinutes", new Rule("10", oneOf("0", "5", "10", "15", "30")));
         m.put("privacy.preview", new Rule("true", BOOL));
         m.put("update.channel", new Rule("stable", oneOf("stable", "beta")));
         m.put("update.token", new Rule("", v -> v.length() <= 200));

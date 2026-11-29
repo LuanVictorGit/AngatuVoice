@@ -73,7 +73,11 @@
       return { legacy: (peer && peer.avatar) || "", media: (peer ? peer.avatarMedia : profile && profile.avatar) || "" };
     },
     status(id) {
-      if (isSelf(id)) return (own() && own().status) || "online";
+      if (isSelf(id)) {
+        const chosen = (own() && own().status) || "online";
+        // This computer went unused: the others already see it, so does the person.
+        return chosen === "online" && AV.state.me.away ? "idle" : chosen;
+      }
       const peer = peerOf(id);
       if (peer) return peer.online ? peer.status || "online" : "offline";
       const profile = known.get(id);

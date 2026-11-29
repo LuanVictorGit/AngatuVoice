@@ -477,10 +477,18 @@ public final class PeerNetwork {
         sendToServer(frame);
     }
 
+    static void away(boolean on) {
+        JsonObject frame = new JsonObject();
+        frame.addProperty("t", "away");
+        frame.addProperty("on", on);
+        sendToServer(frame);
+    }
+
     private static void tick() {
         try {
             long now = System.currentTimeMillis();
             CallService.expire(now).forEach(PeerNetwork::announceMissed);
+            IdleService.tick(now);
             if (now - lastPing >= PING_EVERY_MS) {
                 lastPing = now;
                 ServerLink current = link;
@@ -619,6 +627,10 @@ public final class PeerNetwork {
             leaveAllCalls("invisible");
         }
         ChatService.onWelcome(frame);
+        // The server forgets with the connection: a computer still unused says so again.
+        if (IdleService.away()) {
+            away(true);
+        }
         LiveHub.emit("net", Map.of("connected", true));
         Console.log("Conectado ao servidor, %d online", present.size());
     }

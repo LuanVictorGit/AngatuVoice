@@ -45,6 +45,8 @@ public final class Session {
     volatile String name;
     volatile Look look = Look.PLAIN;
     volatile boolean saidBye;
+    // Whether this computer has gone unused for a while, as its app reports it.
+    volatile boolean away;
     private long windowStart;
     private int windowFrames;
     private long sendWindowStart;
