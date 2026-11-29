@@ -229,7 +229,7 @@
     };
     const account = member.name && member.name !== name ? member.name : member.id.slice(0, 8);
     return E("div", { class: "list-row member-line" },
-      E("button", { class: "flex min-w-0 flex-1 basis-40 items-center gap-3 text-left", title: "Ver perfil de " + name, onclick: () => AV.openProfileCard(member.id, { space: space.id, chat: channelIn(space) }) },
+      E("button", { class: "flex min-w-0 flex-1 basis-40 items-center gap-3 text-left pointer-coarse:min-h-11", title: "Ver perfil de " + name, onclick: () => AV.openProfileCard(member.id, { space: space.id, chat: channelIn(space) }) },
         AV.avatar(member.id, name, "avatar-sm", member.online),
         E("span", { class: "min-w-0 flex-1" }, AV.spaces.paint(E("span", { class: "block truncate font-semibold" }, name + (space.owner === member.id ? " · dono" : "")), found.length ? found[0].color : ""),
           E("span", { class: "block truncate text-xs text-faint" }, account))),

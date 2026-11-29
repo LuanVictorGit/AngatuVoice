@@ -390,7 +390,8 @@ AV.shortTime = function (ts) {
   const day = AV.day(ts);
   if (day === "Hoje") return AV.time(ts);
   if (day === "Ontem") return day;
-  if (Date.now() - ts < 6 * 86400000) return d.toLocaleDateString("pt-BR", { weekday: "short" }).replace(".", "");
+  // The weekday keeps the period of its abbreviation ("sex.", "sáb.").
+  if (Date.now() - ts < 6 * 86400000) return d.toLocaleDateString("pt-BR", { weekday: "short" });
   return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "2-digit" });
 };
 

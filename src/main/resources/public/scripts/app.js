@@ -201,15 +201,18 @@
     } }, AV.icon("more"));
   }
 
+  // What stands beside a title (topic, status, typing) takes only the room the name leaves: its base width is zero.
   function channelTitle(channel) {
     const topic = channel.topic;
     return [
       ["icon", channel.type, () => AV.icon(channel.type === "voice" ? "volume" : "hash", "text-muted")],
-      ["name", channel.name, () => E("h1", { class: "min-w-0 truncate" }, channel.name)],
-      topic && ["topic", topic, () => E("button", { class: "chat-topic min-w-0 truncate max-lg:hidden", title: "Ver o assunto do canal",
+      ["name", channel.id + channel.name, () => E("h1", { class: "min-w-0 truncate" }, channel.name)],
+      topic && ["topic", [channel.id, channel.name, topic].join("|"), () => E("button", { class: "chat-topic min-w-0 grow basis-0 truncate max-lg:hidden", title: "Ver o assunto do canal",
         onclick: () => AV.modal("#" + channel.name, (body) => body.append(E("p", { class: "selectable whitespace-pre-wrap break-words" }, topic)), []) }, topic)],
     ];
   }
+
+  const beside = (visibility, chip) => E("div", { class: "ml-1 flex min-w-0 grow basis-0 overflow-hidden " + visibility }, chip);
 
   function directTitle(id, peer, title) {
     const typing = AV.conv.typingIn(AV.chat).length > 0;
@@ -222,10 +225,11 @@
     return [
       (peer || modern()) && ["avatar:" + id, [online, state, AV.avatarVersion(id), title].join("|"), () => (modern()
         ? E("button", { class: "title-face flex-none", title: "Ver perfil de " + title, "aria-label": "Ver perfil de " + title, onclick: open }, picture()) : picture())],
-      ["name", title + modern(), () => E("h1", { class: "min-w-0 truncate" }, modern() ? E("button", { class: "title-name max-w-full truncate", title: "Ver perfil", onclick: open }, title) : title)],
+      // Two people may share a name: the button opens the profile of this one, so the id is part of what it is.
+      ["name", [id, title, modern()].join("|"), () => E("h1", { class: "min-w-0 truncate" }, modern() ? E("button", { class: "title-name max-w-full truncate", title: "Ver perfil", onclick: open }, title) : title)],
       (typing || peer) && ["presence", [typing, word, text].join("|"), () => (typing
-        ? E("span", { class: "chip chip-typing ml-1 flex-none max-sm:hidden" }, E("span", { class: "typing-dots", "aria-hidden": "true" }, E("i"), E("i"), E("i")), "digitando…")
-        : E("span", { class: "chip ml-1 min-w-0 max-w-48 flex-none max-lg:hidden", title: text }, E("span", { class: "truncate" }, text ? word + " · " + text : word)))],
+        ? beside("max-sm:hidden", E("span", { class: "chip chip-typing min-w-0" }, E("span", { class: "typing-dots flex-none", "aria-hidden": "true" }, E("i"), E("i"), E("i")), E("span", { class: "truncate" }, "digitando…")))
+        : beside("max-lg:hidden", E("span", { class: "chip min-w-0 max-w-48", title: text }, E("span", { class: "truncate" }, text ? word + " · " + text : word))))],
     ];
   }
 
@@ -285,12 +289,14 @@
     const signature = [name, online, !!duplicate, muted, inCall, AV.avatarVersion(id), AV.people.status(id), detail, color, modern()].join("|");
     const flag = (icon, label, cls) => E("span", { class: "flex", title: label, role: "img", "aria-label": label }, AV.icon(icon, "ic-sm " + cls));
     return ["member:" + id, signature, () => {
-      const row = E(modern() ? "button" : "div", { class: "member-row flex items-center gap-3 rounded-md px-2 py-1.5" + (AV.rtc.speaking[id] ? " speaking" : ""), dataset: { peer: id },
+      const row = E(modern() ? "button" : "div", { class: "member-row flex items-center gap-2 rounded-md px-2 py-1.5" + (AV.rtc.speaking[id] ? " speaking" : ""), dataset: { peer: id },
         title: modern() ? "Ver perfil de " + name : null, onclick: modern() ? () => AV.openProfileCard(id, { chat: AV.chat }) : null });
       row.append(...[AV.avatar(id, name, "avatar-sm", online, row),
-        E("div", { class: "min-w-0 flex-1" }, AV.spaces.paint(E("div", { class: "truncate font-semibold " + (online ? "" : "text-faint") }, name), online ? color : ""),
-          E("div", { class: "truncate text-xs text-faint" }, duplicate || !detail ? id.slice(0, 8) : detail)),
-        duplicate && E("span", { class: "chip", title: "Outro participante usa o mesmo nome. Confira o código antes de confiar.", role: "img", "aria-label": "Nome repetido: confira o código" }, AV.icon("alert", "ic-sm")),
+        E("div", { class: "min-w-0 flex-1 text-left" }, AV.spaces.paint(E("div", { class: "truncate font-semibold " + (online ? "" : "text-faint") }, name), online ? color : ""),
+          // The warning sits beside the code to check, so that it never takes the room of the name.
+          E("div", { class: "flex min-w-0 items-center gap-1 text-xs text-faint" },
+            duplicate && E("span", { class: "flex flex-none text-warn", title: "Outro participante usa o mesmo nome. Confira o código antes de confiar.", role: "img", "aria-label": "Nome repetido: confira o código" }, AV.icon("alert", "ic-sm")),
+            E("span", { class: "truncate" }, duplicate || !detail ? id.slice(0, 8) : detail))),
         !self && online && pingSlot(id),
         muted && flag("volume-x", "Silenciado por você", "text-danger"),
         inCall && flag("volume", "Em chamada", "text-ok")].filter(Boolean));

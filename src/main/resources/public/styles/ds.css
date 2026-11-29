@@ -310,8 +310,9 @@ img.embed-img, .embed-img > img, .embed-img > canvas { display: block; max-width
 .voice-play { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border: 0; border-radius: 50%; background: var(--av-accent); color: var(--av-accentink); cursor: pointer; }
 .voice-play .ic { width: 16px; height: 16px; fill: currentColor; }
 .voice-main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-.voice-wave { display: flex; align-items: center; gap: 2px; height: 30px; cursor: pointer; touch-action: none; }
-.voice-wave i { flex: 1; min-width: 2px; border-radius: 2px; background: var(--av-faint); opacity: 0.55; transition: background var(--av-fast) linear; }
+/* The gap shrinks with the player, so the bars never run under the speed button on a narrow screen. */
+.voice-wave { display: flex; align-items: center; gap: min(2px, 0.5%); height: 30px; overflow: hidden; cursor: pointer; touch-action: none; }
+.voice-wave i { flex: 1; min-width: 1px; border-radius: 2px; background: var(--av-faint); opacity: 0.55; transition: background var(--av-fast) linear; }
 .voice-wave i.on { background: var(--av-accent); opacity: 1; }
 .voice-meta { display: flex; gap: 8px; font-size: calc(11px * var(--av-fs)); color: var(--av-muted); font-variant-numeric: tabular-nums; }
 .voice-speed { flex: none; min-width: 38px; height: 24px; padding: 0 6px; border: 0; border-radius: 12px; background: var(--av-bg3); color: var(--av-ink); font: inherit; font-size: calc(11px * var(--av-fs)); font-weight: 700; cursor: pointer; }
@@ -632,7 +633,8 @@ button.chip:hover { background: var(--av-bg2); }
 
 .brand-mark { opacity: 0.82; transition: opacity var(--av-fast) var(--av-ease); text-decoration: none; }
 .brand-mark:hover { opacity: 1; }
-.update-lock { z-index: 10000; }
+/* Above everything, an open image, file reader or menu included: nothing is usable while the app restarts. */
+.update-lock { z-index: 10010; }
 .brand-logo { width: 76px; height: 26px; flex: none; }
 .brand-label { font-size: calc(13px * var(--av-fs)); color: var(--av-faint); white-space: nowrap; }
 :root[data-theme="light"] .brand-on-dark { display: none !important; }
@@ -686,7 +688,9 @@ button.chip:hover { background: var(--av-bg2); }
 /* Touch: targets of at least 44px, and nothing that only a hovering pointer could reveal. */
 @media (pointer: coarse) {
   .btn, .tab, .nav-item, .ctx-item, .suggest-item, .input, .ping-chip, .voice-speed, .md-code-copy, .md-file-more, .tile-viewers, button.chip, .brand-mark, .msg-ref, .pin-strip-main { min-height: 44px; }
-  .btn-icon, .emoji-btn, .voice-play, .msg-avatar, .ping-chip, .tile-viewers { min-width: 44px; min-height: 44px; }
+  .btn-icon, .emoji-btn, .voice-play, .voice-speed, .msg-avatar, .ping-chip, .tile-viewers, .md-file-head .btn, .pin-strip > .btn, .pin-item .btn { min-width: 44px; min-height: 44px; }
+  /* The columns grow with the buttons, or the last one runs off the panel. */
+  .emoji-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); }
   .tile-viewers { justify-content: center; }
   .react { height: auto; min-width: 44px; min-height: 44px; }
   .nav-item, .member-row { min-height: 44px; }

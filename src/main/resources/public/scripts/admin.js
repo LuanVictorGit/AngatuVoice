@@ -474,7 +474,8 @@
 
   const reachable = (chat) => !!chat && !chat.includes("+") && AV.chatName(chat) !== null;
 
-  /* A report carries no position in the history: the search finds it by the words reported, in that conversation. */
+  /* A report filed before the server recorded positions carries none: the search finds the message by the words
+     reported, in that conversation. */
   async function positionOf(report) {
     const line = String(report.text || "").replace(MENTION, "\n").split("\n").map((part) => part.trim()).find((part) => part.length >= 2);
     if (!line) return 0;
@@ -491,11 +492,13 @@
   }
 
   async function goToReported(report, button) {
-    button.disabled = true;
-    let seq = 0;
-    // Without a position the message is still found if it is among the latest ones.
-    try { seq = await positionOf(report); } catch (e) { console.warn("reported message not located", e); }
-    button.disabled = false;
+    let seq = Number(report.seq) || 0;
+    if (!seq) {
+      button.disabled = true;
+      // Without a position the message is still found if it is among the latest ones.
+      try { seq = await positionOf(report); } catch (e) { console.warn("reported message not located", e); }
+      button.disabled = false;
+    }
     if (!panel) return;
     leave();
     AV.search.goTo(report.chat, report.message, seq);

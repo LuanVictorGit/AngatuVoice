@@ -450,8 +450,8 @@
     const active = document.activeElement;
     const focused = active && active.matches("#msg-list .msg[data-id]") ? active.dataset.id : null;
     AV.place($("msg-list"), nodes);
-    // Authors and quoted people who left the list of peers still get their names and pictures.
-    AV.people.ensure(s.msgs.flatMap((m) => [m.from, m.ref && m.ref.from]));
+    // Authors, quoted and mentioned people who left the list of peers still get their names and pictures.
+    AV.people.ensure(s.msgs.flatMap((m) => [m.from, m.ref && m.ref.from, ...(m.mentions || [])]));
     if (keep && !s.hasNewer && s.loaded) scrollBottom();
     else if (anchor) holdAnchor(anchor);
     // A focused row that was built again, or moved, keeps the keyboard.
@@ -539,7 +539,8 @@
     const compact = !!(prev && prev.from === m.from && !m.replyTo && m.ts - prev.ts < GROUP_MS
       && new Date(prev.ts).toDateString() === new Date(m.ts).toDateString());
     const key = [compact, m.edited, m.text, JSON.stringify(m.reactions || []), JSON.stringify(m.embeds || []), JSON.stringify(m.attachments || []),
-      JSON.stringify(m.ref || null), m.pinned, editing === m.id, adminOn(), modern(), canDelete(m), AV.avatarVersion(m.from), nameOf(m.from, m.name), AV.spaces.nameColor(m.chat, m.from), m.ref ? quotedName(m.chat, m.ref.from) : ""].join("|");
+      JSON.stringify(m.ref || null), m.pinned, editing === m.id, adminOn(), modern(), canDelete(m), AV.avatarVersion(m.from), nameOf(m.from, m.name), AV.spaces.nameColor(m.chat, m.from), m.ref ? quotedName(m.chat, m.ref.from) : "",
+      (m.mentions || []).map((id) => nameOf(id)).join()].join("|");
     const cached = rowCache.get(m.id);
     let node;
     if (cached && (cached.key === key || (cached.editing && editing === m.id))) {
