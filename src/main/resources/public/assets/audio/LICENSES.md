@@ -13,7 +13,7 @@ A música de chamada (`assets/ringtone.mp3`) é outro arquivo, escolhido pelo do
 
 - **Direção:** subir é ligar, entrar ou começar. Descer é desligar, sair ou terminar. Todo par usa as mesmas notas em ordem inversa (`peer-muted` e `peer-unmuted`: o mesmo toque, grave e agudo).
 - **Timbre:** diz de quem é o assunto. Microfone e fone em marimba; silenciar alguém em bloco de madeira; sua chamada e canal de voz em harpa; outras pessoas em kalimba; transmissão e espectador em harpa; avisos em celesta; conversa direta em vidro; erro em marimba; telefone em 425 Hz.
-- **Nível:** pico real entre -19,2 e -6,7 dBTP, RMS ativo entre -25,6 e -20,8 dB, para nada estourar sobre as vozes.
+- **Nível:** altos por decisão do dono (29/11/2026), no mesmo patamar da música de chamada: depois do nivelamento, todos receberam +11 dB com limitador, com pico real máximo de -1 dBTP para não distorcer. O volume padrão no app é 100%, ajustável por aviso. Comando: `ffmpeg -af "volume=11dB,alimiter=limit=0.891:level=disabled:latency=1" -ac 1 -ar 48000 -c:a libmp3lame -q:a 3`.
 - **Silêncio:** ensurdecido, você não ouve os avisos sobre outras pessoas nem as mensagens. Seus próprios controles continuam soando.
 - **Laços:** o tom de chamada e a chamada em espera têm o período exato (5 s no padrão; 4 s nas alternativas de tom de chamada) e terminam em silêncio.
 
