@@ -29,11 +29,16 @@ public final class AdminPanel {
     private static final int PEOPLE_PAGE = 50;
     private static final int SPACES_PAGE = 100;
     private static final int MAX_QUERY = 64;
-    private static final long STARTED = System.currentTimeMillis();
     private static final String PROFILES = Saveable.tableName(Profile.class);
     private static final String SPACES = Saveable.tableName(Space.class);
+    private static volatile long startedAt;
 
     private AdminPanel() {
+    }
+
+    // Called as the server starts: the time up counts from there, not from the first look at the panel.
+    public static void start() {
+        startedAt = System.currentTimeMillis();
     }
 
     static JsonObject handle(Session session, String type, JsonObject frame) {
@@ -66,7 +71,7 @@ public final class AdminPanel {
         answer.addProperty("mediaBytes", MediaStore.bytes());
         answer.addProperty("mediaLimit", Settings.mediaLimit());
         answer.addProperty("openReports", ReportService.openCount());
-        answer.addProperty("uptimeMs", System.currentTimeMillis() - STARTED);
+        answer.addProperty("uptimeMs", System.currentTimeMillis() - startedAt);
         answer.addProperty("memoryUsed", runtime.totalMemory() - runtime.freeMemory());
         answer.addProperty("memoryMax", runtime.maxMemory());
         return answer;

@@ -81,7 +81,8 @@ class AdminPanelTest {
         TestClient ana = person("Ana");
         TestClient bia = person("Bia");
         TestClient cid = person("Cid");
-        String id = bia.say("dm:" + ana.id, "ofensa terrível").get("id").getAsString();
+        JsonObject said = bia.say("dm:" + ana.id, "ofensa terrível");
+        String id = said.get("id").getAsString();
 
         assertEquals("Mensagem não encontrada.", cid.refused("report.create", "\"message\":\"" + id + "\",\"reason\":\"curiosidade\""),
                 "nothing leaks through a report");
@@ -101,6 +102,7 @@ class AdminPanelTest {
         JsonObject event = admin.next("admin.report");
         assertEquals(1, event.get("openReports").getAsInt());
         assertEquals(report, event.getAsJsonObject("report").get("id").getAsString());
+        assertEquals(said.get("seq").getAsLong(), event.getAsJsonObject("report").get("seq").getAsLong());
         assertFalse(inactive.received("admin.report", 300));
         assertEquals(report, ana.ok("report.create", "\"message\":\"" + id + "\",\"reason\":\"de novo\"").get("id").getAsString());
 
@@ -108,6 +110,7 @@ class AdminPanelTest {
         bia.ok("chat.delete", "\"id\":\"" + id + "\"");
         JsonObject kept = find(admin.ok("admin.reports", "\"status\":\"open\"").getAsJsonArray("reports"), report);
         assertEquals("ofensa terrível", kept.get("text").getAsString());
+        assertEquals(said.get("seq").getAsLong(), kept.get("seq").getAsLong());
         assertEquals(bia.id, kept.get("person").getAsString());
         assertEquals("Bia", kept.get("personName").getAsString());
         assertEquals(ana.id, kept.get("reporter").getAsString());

@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import br.com.angatusistemas.voicerelay.services.NetHub;
 import com.google.gson.JsonObject;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeAll;
@@ -98,6 +100,38 @@ class NetTest {
         outsider.send("{\"t\":\"route\",\"to\":\"" + group + "\",\"f\":{\"t\":\"call\"}}");
         Thread.sleep(200);
         assertEquals(0, member.frames.stream().filter(f -> "route".equals(f.get("t").getAsString())).count());
+    }
+
+    @Test
+    void joiningAGroupShowsItsPeopleToTheNewcomerAndNobodyElse() throws Exception {
+        String group = "g_" + HexFormat.of().formatHex(UUID.randomUUID().toString().getBytes(), 0, 8);
+        String proof = "[{\"id\":\"" + group + "\",\"token\":\"" + "d".repeat(64) + "\"}]";
+        TestClient member = TestClient.modern("Ana", proof).ready();
+        TestClient old = TestClient.legacy("Bia", proof).ready();
+        TestClient stranger = TestClient.modern("Cid", "[]").ready();
+        TestClient hidden = TestClient.modern("Duda", proof).ready();
+        hidden.ok("profile.set", "\"status\":\"invisible\"");
+        TestClient newcomer = TestClient.modern("Eva", "[]").ready();
+        Thread.sleep(300);
+        newcomer.frames.clear();
+        member.frames.clear();
+
+        newcomer.send("{\"t\":\"groups\",\"groups\":" + proof + "}");
+        Set<String> shown = new HashSet<>();
+        while (shown.size() < 2) {
+            JsonObject peer = newcomer.next("peer").getAsJsonObject("peer");
+            assertTrue(peer.getAsJsonArray("groups").toString().contains(group), "shown with the group they now share");
+            shown.add(peer.get("id").getAsString());
+        }
+        assertEquals(Set.of(member.id, old.id), shown);
+        assertFalse(newcomer.received("peer", 300), "neither a stranger nor someone invisible is sent");
+        assertEquals(newcomer.id, member.next("peer").getAsJsonObject("peer").get("id").getAsString());
+        assertFalse(stranger.frames.stream().anyMatch(f -> f.toString().contains(group)), "the group stays private");
+
+        // Telling the same groups again brings nothing back to the one who told.
+        newcomer.frames.clear();
+        newcomer.send("{\"t\":\"groups\",\"groups\":" + proof + "}");
+        assertFalse(newcomer.received("peer", 300));
     }
 
     @Test

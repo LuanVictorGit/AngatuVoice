@@ -26,6 +26,7 @@ public final class Report extends Saveable {
     private String chat;
     private String text;
     private long messageTs;
+    private long messageSeq;
     private int attachments;
     private String reason;
     private long at;

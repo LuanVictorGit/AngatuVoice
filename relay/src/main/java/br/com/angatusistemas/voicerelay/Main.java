@@ -3,6 +3,7 @@ package br.com.angatusistemas.voicerelay;
 import br.com.angatusistemas.lib.AngatuLib;
 import br.com.angatusistemas.lib.javalin.JavalinAPI;
 import br.com.angatusistemas.lib.javalin.classes.RequestLogMode;
+import br.com.angatusistemas.voicerelay.services.AdminPanel;
 import br.com.angatusistemas.voicerelay.services.AdminService;
 import br.com.angatusistemas.voicerelay.services.AttachmentStore;
 import br.com.angatusistemas.voicerelay.services.AuditLog;
@@ -52,6 +53,7 @@ public final class Main {
         SpaceService.start();
         ReportService.start();
         AuditLog.start();
+        AdminPanel.start();
         new AngatuLib("voice.angatusistemas.com.br", port, false);
         // The default of 200 platform threads costs more memory than the whole container has to spare; frames queue instead.
         if (JavalinAPI.get().jettyServer().threadPool() instanceof QueuedThreadPool pool) {

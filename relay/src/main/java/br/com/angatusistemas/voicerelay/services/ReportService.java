@@ -90,6 +90,7 @@ public final class ReportService {
             report.setChat(message.getChat());
             report.setText(message.getText() == null ? "" : message.getText());
             report.setMessageTs(message.getTs());
+            report.setMessageSeq(message.getSeq());
             report.setAttachments(message.getAttachments().size());
         }
         Report filed = file(session, report, about);
@@ -206,6 +207,10 @@ public final class ReportService {
             view.addProperty("chat", report.getChat());
             view.addProperty("text", report.getText());
             view.addProperty("messageTs", report.getMessageTs());
+            // Where the message sits in the history, so the panel can jump to it; reports filed before this carry none.
+            if (report.getMessageSeq() > 0) {
+                view.addProperty("seq", report.getMessageSeq());
+            }
             view.addProperty("attachments", report.getAttachments());
         }
         if (!Report.OPEN.equals(report.getStatus())) {

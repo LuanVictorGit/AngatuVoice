@@ -197,6 +197,10 @@ nunca faz parte da view.
 - Presença: `peer.spaces` traz os servidores em comum (a lista `peer.groups` continua só com
   `publico` e grupos `g_…`). Ao entrar, sair, ser expulso ou banido, o servidor reenvia `peer` entre a
   pessoa e os membros. Quando um servidor é apagado não há reenvio: o app tira o id dos `peers`.
+- Quem entra num grupo (quadro `groups`) recebe, só naquela conexão, o `peer` de cada pessoa visível
+  desse grupo, antes de os outros saberem da entrada; os demais continuam recebendo o `peer` de quem
+  entrou. Quando um grupo ou servidor passa a ser comum aos dois, o app conta ao outro (`rooms`) as
+  chamadas em que está.
 
 ### Chat e chamadas em canal
 
@@ -274,7 +278,7 @@ nunca faz parte da view.
 | `report.create` | `message?`, `person?` (ao menos um), `reason` (3–500) | `id` |
 | `admin.reports` | `status?` (`open`/`resolved`/`dismissed`), `offset?` | `reports` (50), `next` |
 | `admin.report.resolve` | `id`, `status` (`resolved`/`dismissed`), `note?` | `report` |
-| `admin.overview` | — | `online`, `sessions`, `people`, `spaces`, `messageCount`, `messageBytes`, `attachmentBytes`, `attachmentLimit`, `mediaBytes`, `mediaLimit`, `openReports`, `uptimeMs`, `memoryUsed`, `memoryMax` (heap) |
+| `admin.overview` | — | `online`, `sessions`, `people`, `spaces`, `messageCount`, `messageBytes`, `attachmentBytes`, `attachmentLimit`, `mediaBytes`, `mediaLimit`, `openReports`, `uptimeMs` (desde a subida do servidor), `memoryUsed`, `memoryMax` (heap) |
 | `admin.people` | `q?` (nome ou começo do id), `offset?` | `people` (50): `{id,name,online,banned,mutedUntil,admin,firstSeen,lastSeen}`, `next` |
 | `admin.spaces` | `offset?` | `spaces` (100): `{id,name,owner,ownerName,memberCount,channels,createdAt}`, `next` |
 | `admin.space.delete` | `space`, `confirm` (nome exato) | — |
@@ -287,7 +291,8 @@ Todos os `admin.*` exigem o modo administrador ativo.
 **Denúncia.** Só do que a pessoa consegue ler; guarda cópia do texto, da conversa e do autor, como
 estavam. A mesma denúncia ainda aberta devolve o mesmo `id`. Limite: 5 a cada 10 minutos por pessoa
 (20 por endereço); até 2.000 abertas. Cada denúncia: `{id,at,status,reason,reporter,reporterName,
-person,personName,message?,chat?,text?,messageTs?,attachments?,note?,resolvedBy?,resolvedAt?}`.
+person,personName,message?,chat?,text?,messageTs?,seq?,attachments?,note?,resolvedBy?,resolvedAt?}`.
+Com `message` vem `seq`, a posição dela no histórico da conversa, para o painel saltar direto até ela.
 Administradores ativos recebem `{t:"admin.report", report, openReports}` na criação e na resolução.
 
 **Auditoria.** `{at,by,byName,action,target,targetName,detail,space}`; `action` é o nome do pedido

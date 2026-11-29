@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -358,8 +359,14 @@ public final class NetHub {
             case "sync" -> ChatService.legacySync(session, frame);
             case "groups" -> {
                 Set<String> proven = provenGroups(frame);
+                Set<String> gained = new HashSet<>(proven);
+                gained.removeAll(session.groups);
                 session.groups.retainAll(proven);
                 session.groups.addAll(proven);
+                // Before the others hear of this one: whatever they answer must find their groups already known here.
+                if (!gained.isEmpty()) {
+                    showGroupMates(session, gained);
+                }
                 announceChange(session);
             }
             case "name" -> {
@@ -703,14 +710,30 @@ public final class NetHub {
         rest.forEach(other -> showTo(other, List.of(person)));
     }
 
-    // With the subject's turn held, so nobody is shown as present after they were announced gone.
+    /* Whoever just entered a group was told of its people when they shared none of it with them: everyone with one of the
+       new groups is shown to that connection again. Nobody else is sent, and the other connections already know. */
+    private static void showGroupMates(Session viewer, Set<String> gained) {
+        for (String person : PEOPLE.keySet()) {
+            Session known = latest(person);
+            if (!person.equals(viewer.id) && known != null && !Collections.disjoint(known.groups, gained)) {
+                whilePresent(person, shown -> viewer.send(peerFrame("peer", shown, viewer)));
+            }
+        }
+    }
+
     private static void showTo(String subject, List<String> viewers) {
+        whilePresent(subject,
+                shown -> viewers.forEach(person -> sessionsOf(person).forEach(viewer -> viewer.send(peerFrame("peer", shown, viewer)))));
+    }
+
+    // With the subject's turn held, so nobody is shown as present after they were announced gone.
+    private static void whilePresent(String subject, Consumer<Session> show) {
         ReentrantLock turn = presenceTurn(subject);
         turn.lock();
         try {
             Session shown = latest(subject);
             if (shown != null && !shown.invisible()) {
-                viewers.forEach(person -> sessionsOf(person).forEach(viewer -> viewer.send(peerFrame("peer", shown, viewer))));
+                show.accept(shown);
             }
         } finally {
             turn.unlock();

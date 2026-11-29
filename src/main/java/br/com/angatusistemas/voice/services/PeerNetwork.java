@@ -648,8 +648,8 @@ public final class PeerNetwork {
             storePeers(List.of(person));
         }
         LiveHub.emit("peer.changed", Map.of("id", person.id));
-        // Sharing a new space opens its voice channels to the two: each tells the other the calls they are in.
-        if (before != null && !before.spaces.containsAll(person.spaces)) {
+        // Sharing a new space or group opens its calls to the two: each tells the other the calls they are in.
+        if (before != null && (!before.spaces.containsAll(person.spaces) || !before.groups.containsAll(person.groups))) {
             tellRooms(person);
         }
         for (String room : CallService.roomsOf(person.id)) {

@@ -300,6 +300,21 @@ class ModernServerTest {
         assertFalse(unread.getAsJsonObject("recent").has("publico"));
     }
 
+    @Test
+    @Order(20)
+    void whoeverEntersAGroupHearsOfTheCallAlreadyGoingOnThere() throws Exception {
+        String group = Page.json(page.app().postJson("/api/groups", "{\"name\":\"Sala\"}").body()).get("id").getAsString();
+        assertEquals(204, call(group, true).statusCode());
+        relay.await("the group call", frame -> "route".equals(frame.get("t").getAsString()) && group.equals(frame.get("to").getAsString()));
+        // Bia was known without the group: the server shows her again once she enters it.
+        relay.send("{\"t\":\"peer\",\"peer\":" + peer(BIA, "Bia", "online", "[]").replace("[\"publico\"]",
+                "[\"publico\",\"" + group + "\"]") + "}");
+        JsonObject told = relay.await("the calls told to Bia", frame -> "route".equals(frame.get("t").getAsString())
+                && BIA.equals(frame.get("to").getAsString()) && "rooms".equals(frame.getAsJsonObject("f").get("t").getAsString()));
+        assertTrue(told.getAsJsonObject("f").toString().contains(group), told.toString());
+        assertEquals(204, call(group, false).statusCode());
+    }
+
     private static void choose(String rules) throws Exception {
         assertEquals(200, page.app().putJson("/api/settings", "{\"notify.chats\":\"" + rules + "\"}").statusCode());
     }
